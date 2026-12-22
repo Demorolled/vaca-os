@@ -54,7 +54,7 @@ HF_OS_BASE = "https://huggingface.co/datasets/StevenWoods/vaca-os/resolve/main/"
 HF_LLM_BASE = "https://huggingface.co/StevenWoods/vaca-llm/resolve/main/"
 OS_FILES = {
     "rootfs": ("vaca-os-rootfs-20261221.tar.zst",
-               "06d0bc95a1546877431fd0092a4902e8c4a6e2dbbdfd3aa8c8d84c838c7a60b2"),
+               "bc75e5e113dc7bdc938c88b4512b358d9766f45717f449dd0b6a817130b2bfdf"),
     "home":   ("vaca-os-home-20261221.tar.zst",
                "832081904ef3bb835d868a4bfe602648654279f0de373a0ea1447f8e5dcf4102"),
     "winapp": ("vaca-os-winapp-20261221.tar.zst",
