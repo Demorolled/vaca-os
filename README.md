@@ -87,12 +87,28 @@ Checks with no disk touched:
 The default password for the `vaca` user is `gemini101`. Change it after the
 first login.
 
+## Dual boot (installer v0.3)
+
+Tick **Dual boot** on the Boot page, or run
+`./vaca-os-installer plan --dual-boot`:
+
+- The other systems on the disk are kept. Nothing is erased.
+- Vaca OS goes into the free (unused) space on the disk. Shrink the other
+  system first if there is no free space.
+- On UEFI it reuses the existing EFI System Partition and does not format it.
+- GRUB keeps the three Vaca doors and adds the other systems (Windows Boot
+  Manager and any system `os-prober` finds) to the same menu.
+- `apply` uses `sfdisk --append`, so the old partition table is kept.
+
+Not tested live yet: an install beside a real other system.
+
 ## Files
 
 - `vaca-os-installer` — the installer (Python 3; GTK3 window and CLI).
 - `tools/export-vaca-os-20261222.sh` — makes the rootfs, home and Windows-app
   archives from a running Vaca OS, for upload to Hugging Face.
 - `docs/APPS.md` — app list and the bare-metal / server split.
+- `docs/APP-LIST.md` — complete list of all apps added to Vaca OS.
 - `docs/APP-LIST.md` — complete list of all apps added to Vaca OS.
 - `apps/` — source of the 28 corrected Vaca mini apps (GTK3, Python 3).
   The copy on the box is at `~/.local/share/vaca-apps/<id>/<id>.py`.

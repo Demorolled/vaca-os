@@ -23,6 +23,10 @@ Pages (copied from the Ubuntu desktop installer order):
     vaca-os-installer apply --yes  install Vaca OS on the disk in the plan
                                    (needs root; erases the target disk)
 
+Dual boot (v0.3): `plan --dual-boot` keeps the other systems on the disk,
+puts Vaca OS in the free space, mounts the existing EFI System Partition
+and adds the other systems to the GRUB boot menu.
+
 The root filesystem, the home template, the Windows apps and the LLM come
 from Hugging Face. The URL and the SHA256 of each file are checked.
 
@@ -38,7 +42,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.2"
+VERSION = "0.3"
 PLAN_PATH = os.path.join(os.path.expanduser("~"), ".config", "vaca",
                          "install-plan.json")
 MIN_ESP_MIB = 538            # subiquity uses 538 MiB as the ESP minimum
@@ -53,10 +57,10 @@ DEFAULT_PASSWORD = "gemini101"
 HF_OS_BASE = "https://huggingface.co/datasets/StevenWoods/vaca-os/resolve/main/"
 HF_LLM_BASE = "https://huggingface.co/StevenWoods/vaca-llm/resolve/main/"
 OS_FILES = {
-    "rootfs": ("vaca-os-rootfs-20261221.tar.zst",
-               "bc75e5e113dc7bdc938c88b4512b358d9766f45717f449dd0b6a817130b2bfdf"),
-    "home":   ("vaca-os-home-20261221.tar.zst",
-               "832081904ef3bb835d868a4bfe602648654279f0de373a0ea1447f8e5dcf4102"),
+    "rootfs": ("vaca-os-rootfs-20261222.tar.zst",
+               "862d93801919b5f4a190899f38c661ce13e4327e10bc9bb5a89a9303a1f1f280"),
+    "home":   ("vaca-os-home-20261222.tar.zst",
+               "81a7e45cbdb83d62736a94b3e856d6626a0d493c2867363c682e560bbfa0cddb"),
     "winapp": ("vaca-os-winapp-20261221.tar.zst",
                "815d4527c40dbcfba5bea5cfa4f564a6ad3f5dfadce7092fab318c34d66017f2"),
 }
@@ -133,7 +137,7 @@ def run_lsblk():
         out = subprocess.run(
             ["lsblk", "-J", "-b", "-o",
              "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,PARTTYPE,MODEL,RM,TRAN,"
-             "LOG-SEC,MOUNTPOINTS"],
+             "START,LOG-SEC,MOUNTPOINTS"],
             capture_output=True, text=True, timeout=10, check=True).stdout
         return json.loads(out or "{}")
     except Exception:
@@ -155,6 +159,7 @@ def disks_from_lsblk(data, skip_removable=True):
                 "name": p.get("name") or "",
                 "path": p.get("path") or "",
                 "size": int(p.get("size") or 0),
+                "start": int(p.get("start") or 0),
                 "fstype": p.get("fstype") or "",
                 "label": p.get("label") or "",
                 "parttype": p.get("parttype") or "",
@@ -181,6 +186,29 @@ def scan():
     return {"uefi": is_uefi(), "disks": disks_from_lsblk(run_lsblk())}
 
 
+def free_regions(disk):
+    """Free byte ranges (start, size) on a disk, largest first."""
+    size = int(disk.get("size") or 0)
+    sector = int(disk.get("sector") or 512)
+    spans = []
+    for p in disk.get("partitions") or []:
+        st = int(p.get("start") or 0) * sector
+        sz = int(p.get("size") or 0)
+        if st and sz:
+            spans.append((st, st + sz))
+    spans.sort()
+    out = []
+    cur = mib_to_bytes(1)
+    for a, b in spans:
+        if a > cur:
+            out.append((cur, a - cur))
+        cur = max(cur, b)
+    if size > cur:
+        out.append((cur, size - cur))
+    out.sort(key=lambda r: r[1], reverse=True)
+    return out
+
+
 # --------------------------------------------------------------- boot plan
 
 def gib_to_bytes(g):
@@ -193,7 +221,8 @@ def mib_to_bytes(m):
 
 def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
               separate_boot=False, boot_mib=DEFAULT_BOOT_MIB,
-              swap_mib=0, root_label=ROOT_LABEL, gpt_table=False):
+              swap_mib=0, root_label=ROOT_LABEL, gpt_table=False,
+              dual_boot=False):
     """Build the partition layout for one whole disk.
 
     disk is one dict from disks_from_lsblk. Returns a dict with:
@@ -218,6 +247,23 @@ def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
     table = "gpt" if (uefi or gpt_table) else "msdos"
     parts = []
     n = 1
+    previous = list(disk.get("partitions") or [])
+    keep_esp = None
+    free_start = 0
+    free_size = 0
+    if dual_boot:
+        warnings.append("dual boot: existing partitions are kept; "
+                        "Vaca OS goes in free space on the disk")
+        if uefi:
+            keep_esp = next((p for p in previous
+                             if "esp" in (p.get("parttype") or "").lower()
+                             or (p.get("fstype") or "") == "vfat"), None)
+            if not keep_esp:
+                errors.append("dual boot on UEFI needs an existing "
+                              "EFI System Partition (FAT32)")
+        regions = free_regions(disk)
+        if regions:
+            free_start, free_size = regions[0]
 
     def add(role, size, fstype, mount, label_, kind):
         nonlocal n
@@ -228,12 +274,16 @@ def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
         })
         n += 1
 
-    if uefi:
-        if esp_mib < MIN_ESP_MIB:
-            errors.append("EFI System Partition must be at least %d MiB"
-                          % MIN_ESP_MIB)
-        add("esp", mib_to_bytes(esp_mib), "vfat", "/boot/efi", "VACAEFI",
-            "esp")
+    if not dual_boot:
+        if uefi:
+            if esp_mib < MIN_ESP_MIB:
+                errors.append("EFI System Partition must be at least %d MiB"
+                              % MIN_ESP_MIB)
+            add("esp", mib_to_bytes(esp_mib), "vfat", "/boot/efi",
+                "VACAEFI", "esp")
+        elif table == "gpt":
+            add("bios_grub", mib_to_bytes(BIOS_GRUB_MIB), "", "", "",
+                "bios_grub")
     elif table == "gpt":
         add("bios_grub", mib_to_bytes(BIOS_GRUB_MIB), "", "", "",
             "bios_grub")
@@ -244,13 +294,25 @@ def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
         add("swap", mib_to_bytes(swap_mib), "swap", "[swap]", "VACASWAP",
             "swap")
     used = sum(p["size"] for p in parts)
-    # sfdisk_script starts the first partition at 1 MiB (sector 2048)
-    rest = size - used - mib_to_bytes(1)
-    if rest < gib_to_bytes(MIN_ROOT_GIB):
+    if dual_boot:
+        avail = free_size
+        if avail <= 0 and not any("free (unused) space" in e
+                                  for e in errors):
+            errors.append("dual boot needs free (unused) space on the disk; "
+                          "shrink the other system first")
+    else:
+        # sfdisk_script starts the first partition at 1 MiB (sector 2048)
+        avail = size - mib_to_bytes(1)
+    rest = avail - used
+    if not dual_boot and rest < gib_to_bytes(MIN_ROOT_GIB):
         errors.append("not enough space for root: %d GiB free, %d GiB needed"
                       % (rest // gib_to_bytes(1), MIN_ROOT_GIB))
+    if dual_boot and 0 < rest < gib_to_bytes(MIN_ROOT_GIB):
+        errors.append("not enough free space for root: %d GiB free, "
+                      "%d GiB needed" % (rest // gib_to_bytes(1),
+                                         MIN_ROOT_GIB))
     add("root", max(rest, 0), "ext4", "/", label, "linux")
-    if table == "msdos":
+    if table == "msdos" and not dual_boot:
         # MBR boot flag: on /boot when it exists, else on root.
         flagged = [p for p in parts if p["role"] == "boot"] or [parts[-1]]
         flagged[0]["boot_flag"] = True
@@ -268,6 +330,10 @@ def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
             fstab.append("LABEL=VACABOOT /boot ext4 defaults 0 2")
         elif p["role"] == "swap":
             fstab.append("LABEL=%s none swap sw 0 0" % p["label"])
+    if dual_boot and keep_esp:
+        el = keep_esp.get("label") or ""
+        if el:
+            fstab.append("LABEL=%s /boot/efi vfat umask=0077 0 1" % el)
     return {
         "version": VERSION,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -277,6 +343,16 @@ def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
         "disk_size": size,
         "sector": int(disk.get("sector") or 512),
         "bootloader_disk": bootloader_disk,
+        "dual_boot": bool(dual_boot),
+        "keep_esp": bool(keep_esp),
+        "esp_device": (keep_esp or {}).get("path") or "",
+        "free_start": free_start,
+        "free_size": free_size,
+        "other_os": ([{"path": p.get("path") or "",
+                       "fstype": p.get("fstype") or "",
+                       "label": p.get("label") or "",
+                       "size": int(p.get("size") or 0)}
+                      for p in previous] if dual_boot else []),
         "partitions": parts,
         "commands": cmds,
         "fstab": fstab,
@@ -307,8 +383,11 @@ def sfdisk_script(plan):
     """The sfdisk script that writes the planned partition table."""
     table = plan.get("table", "gpt")
     sector = int(plan.get("sector") or 512)
-    lines = ["label: %s" % ("gpt" if table == "gpt" else "dos")]
-    start = 2048 if table == "gpt" else 2048
+    dual = bool(plan.get("dual_boot"))
+    lines = []
+    if not dual:
+        lines.append("label: %s" % ("gpt" if table == "gpt" else "dos"))
+    start = (int(plan.get("free_start") or 0) // sector) if dual else 2048
     for p in plan.get("partitions", []):
         size_sec = max(int(p["size"]) // sector, 1)
         words = ["start=%d" % start, "size=%d" % size_sec]
@@ -335,19 +414,31 @@ def full_commands(plan):
         "cat > /tmp/vaca-layout.sfdisk <<'EOF'",
         sfdisk_script(plan).rstrip("\n"),
         "EOF",
-        "sfdisk --wipe always %s < /tmp/vaca-layout.sfdisk" % disk,
+        ("sfdisk --append %s < /tmp/vaca-layout.sfdisk" % disk)
+        if plan.get("dual_boot") else
+        ("sfdisk --wipe always %s < /tmp/vaca-layout.sfdisk" % disk),
         "partprobe %s" % disk,
     ]
-    for p in parts:
-        dev = p.get("device", "")
-        if p["role"] == "esp":
-            lines.append("mkfs.vfat -F32 -n %s %s" % (p["label"], dev))
-        elif p["role"] in ("root", "boot"):
-            lines.append("mkfs.ext4 -F -L %s %s" % (p["label"], dev))
-        elif p["role"] == "swap":
-            lines.append("mkswap -L %s %s" % (p["label"], dev))
-    mount = [p["device"] for p in parts if p["role"] == "root"]
-    root = mount[0] if mount else "/dev/sdX2"
+    if plan.get("dual_boot"):
+        lines.append("# new partitions are found by label: blkid -L LABEL")
+        if plan.get("esp_device"):
+            lines.append("# keep the existing EFI System Partition: %s"
+                         % plan["esp_device"])
+    else:
+        for p in parts:
+            dev = p.get("device", "")
+            if p["role"] == "esp":
+                lines.append("mkfs.vfat -F32 -n %s %s" % (p["label"], dev))
+            elif p["role"] in ("root", "boot"):
+                lines.append("mkfs.ext4 -F -L %s %s" % (p["label"], dev))
+            elif p["role"] == "swap":
+                lines.append("mkswap -L %s %s" % (p["label"], dev))
+    mount = [p.get("device", "") for p in parts
+             if p["role"] == "root" and p.get("device")]
+    root = mount[0] if mount else ("/dev/disk/by-label/%s"
+                                   % (next((p.get("label") for p in parts
+                                            if p["role"] == "root"),
+                                           ROOT_LABEL)))
     lines += [
         "mount %s /mnt/vaca" % root,
         "# copy the Vaca OS root filesystem to /mnt/vaca",
@@ -358,6 +449,8 @@ def full_commands(plan):
             lines.append("mount %s /mnt/vaca/boot" % p["device"])
         if p["role"] == "esp" and p.get("device"):
             lines.append("mount %s /mnt/vaca/boot/efi" % p["device"])
+    if plan.get("dual_boot") and plan.get("esp_device"):
+        lines.append("mount %s /mnt/vaca/boot/efi" % plan["esp_device"])
     if uefi:
         lines.append("grub-install --target=x86_64-efi --efi-directory="
                      "/mnt/vaca/boot/efi --boot-directory=/mnt/vaca/boot")
@@ -387,14 +480,14 @@ def app_choices(selected=None):
 def build_plan(disk=None, uefi=None, *, esp_mib=DEFAULT_ESP_MIB,
                separate_boot=False, boot_mib=DEFAULT_BOOT_MIB,
                swap_mib=0, root_label=ROOT_LABEL, gpt_table=False, apps=None,
-               llm_mode="baremetal", llm_server=""):
+               llm_mode="baremetal", llm_server="", dual_boot=False):
     if uefi is None:
         uefi = is_uefi()
     plan = boot_plan(disk, uefi, esp_mib=esp_mib,
                      separate_boot=separate_boot, boot_mib=boot_mib,
                      swap_mib=swap_mib, root_label=root_label,
-                     gpt_table=gpt_table)
-    if disk:
+                     gpt_table=gpt_table, dual_boot=dual_boot)
+    if disk and not dual_boot:
         device_paths(disk.get("path") or "", plan)
     plan["commands"] = full_commands(plan)
     plan["apps"] = app_choices(apps)
@@ -476,8 +569,8 @@ def run_cmd(cmd, log=print, input_text=None, check=True, capture=False):
     return p
 
 
-def three_door_grub_cfg(kernel, initrd, root_label=ROOT_LABEL):
-    """The Vaca OS grub.cfg: three doors (desktop, game, work)."""
+def three_door_grub_cfg(kernel, initrd, root_label=ROOT_LABEL, extra=""):
+    """The Vaca OS grub.cfg: three doors (desktop, game, work) + extra."""
     head = (
         "set timeout=10\nset default=0\nset gfxpayload=keep\n"
         "if loadfont /boot/grub/fonts/unicode.pf2 ; then\n"
@@ -497,6 +590,62 @@ def three_door_grub_cfg(kernel, initrd, root_label=ROOT_LABEL):
                    'loglevel=4 vaca.door=%s console=tty0 console=ttyS0,115200\n'
                    '    initrd /boot/%s\n}\n' % (
                        title, door, kernel, root_label, door, initrd))
+    body = "\n".join(out)
+    if extra:
+        body += "\n# other systems on the disk (dual boot)\n" + extra
+    return body
+
+
+def other_os_grub_entries(parts, uefi, esp_dir="", esp_device="",
+                          log=print):
+    """GRUB menu entries for the other systems on a dual-boot disk."""
+    chain_efi = ('menuentry "%s" {\n'
+                 '    insmod chain\n    insmod part_gpt\n'
+                 '    insmod fat\n'
+                 '    search --no-floppy --file --set=root /%s\n'
+                 '    chainloader /%s\n}\n')
+    chain_p1 = ('menuentry "%s" {\n'
+                '    insmod chain\n    insmod part_gpt\n'
+                '    insmod part_msdos\n    insmod ntfs\n'
+                '    insmod fat\n'
+                '    search --no-floppy --file --set=root /bootmgr\n'
+                '    chainloader +1\n}\n')
+    out = []
+    seen = set()
+    if uefi and esp_dir:
+        rel = "EFI/Microsoft/Boot/bootmgfw.efi"
+        if os.path.exists(os.path.join(esp_dir, rel)):
+            out.append(chain_efi % ("Windows Boot Manager", rel, rel))
+            seen.add("windows")
+    if shutil.which("os-prober"):
+        try:
+            r = subprocess.run(["os-prober"], capture_output=True, text=True,
+                               timeout=60)
+            for line in (r.stdout or "").splitlines():
+                cols = line.split(":")
+                if len(cols) < 5:
+                    continue
+                dev, _long, short, _kind, efi = (cols + [""] * 5)[:5]
+                if dev in seen:
+                    continue
+                seen.add(dev)
+                if efi and efi.lower().endswith(".efi"):
+                    efi = efi.lstrip("/")
+                    out.append(chain_efi % (short, efi, efi))
+                else:
+                    out.append(chain_p1 % short)
+        except Exception as e:
+            log("  os-prober failed: %s" % e)
+    if not out:
+        for p in parts:
+            ft = (p.get("fstype") or "").lower()
+            if ft in ("ntfs", "ntfs3", "vfat", "exfat"):
+                lab = p.get("label") or p.get("path") or "other system"
+                ent = chain_p1.replace(
+                    "search --no-floppy --file --set=root /bootmgr",
+                    "search --no-floppy --label --set=root " +
+                    lab.replace(" ", "\\ "))
+                out.append(ent % lab)
     return "\n".join(out)
 
 
@@ -636,18 +785,41 @@ def apply_plan(plan, *, rootfs_path="", cache_dir="/var/tmp/vaca-install",
 
     try:
         log("== 1. partition layout on %s ==" % disk)
-        run_cmd(["sfdisk", "--wipe", "always", disk], log=log,
-                input_text=sfdisk_script(plan))
+        dual = bool(plan.get("dual_boot"))
+        if dual:
+            run_cmd(["sfdisk", "--append", disk], log=log,
+                    input_text=sfdisk_script(plan))
+        else:
+            run_cmd(["sfdisk", "--wipe", "always", disk], log=log,
+                    input_text=sfdisk_script(plan))
         run_cmd(["partprobe", disk], log=log, check=False)
         run_cmd(["udevadm", "settle", "--timeout=15"], log=log, check=False)
-        for p in parts:
-            dev = p["device"]
-            for _ in range(30):
-                if os.path.exists(dev):
-                    break
-                time.sleep(1)
-            if not os.path.exists(dev):
-                raise RuntimeError("device did not appear: %s" % dev)
+        if dual:
+            for p in parts:
+                lab = p.get("label") or ""
+                dev = ""
+                for _ in range(30):
+                    if lab:
+                        r = subprocess.run(["blkid", "-L", lab],
+                                           capture_output=True, text=True)
+                        dev = (r.stdout or "").strip()
+                    if dev:
+                        break
+                    time.sleep(1)
+                if not dev:
+                    raise RuntimeError("new partition did not appear: %s"
+                                       % (lab or p.get("role")))
+                p["device"] = dev
+                log("  new partition %s -> %s" % (p.get("role"), dev))
+        else:
+            for p in parts:
+                dev = p["device"]
+                for _ in range(30):
+                    if os.path.exists(dev):
+                        break
+                    time.sleep(1)
+                if not os.path.exists(dev):
+                    raise RuntimeError("device did not appear: %s" % dev)
 
         log("== 2. filesystems ==")
         for p in parts:
@@ -675,6 +847,11 @@ def apply_plan(plan, *, rootfs_path="", cache_dir="/var/tmp/vaca-install",
                 os.makedirs(dst, exist_ok=True)
                 run_cmd(["mount", p["device"], dst], log=log)
                 mounts.append(dst)
+        if dual and plan.get("esp_device"):
+            dst = os.path.join(root, "boot/efi")
+            os.makedirs(dst, exist_ok=True)
+            run_cmd(["mount", plan["esp_device"], dst], log=log)
+            mounts.append(dst)
 
         log("== 3. root filesystem from Hugging Face ==")
         fn, want = OS_FILES["rootfs"]
@@ -864,14 +1041,24 @@ def apply_plan(plan, *, rootfs_path="", cache_dir="/var/tmp/vaca-install",
                        if p["role"] == "root"), ROOT_LABEL)
         grub_dir = os.path.join(boot, "grub")
         os.makedirs(grub_dir, exist_ok=True)
+        extra = ""
+        if plan.get("dual_boot"):
+            esp_dir = os.path.join(root, "boot/efi") if uefi else ""
+            extra = other_os_grub_entries(
+                plan.get("other_os") or [], uefi, esp_dir,
+                plan.get("esp_device") or "", log=log)
+            log("  other systems in the GRUB menu: %d" %
+                extra.count("menuentry"))
         with open(os.path.join(grub_dir, "grub.cfg"), "w") as f:
             f.write(three_door_grub_cfg(
-                kernels[-1], initrds[-1] if initrds else "", rlabel))
+                kernels[-1], initrds[-1] if initrds else "", rlabel, extra))
         if uefi:
-            run_cmd(["grub-install", "--target=x86_64-efi",
-                     "--efi-directory=" + root + "/boot/efi",
-                     "--boot-directory=" + root + "/boot",
-                     "--removable"], log=log)
+            cmd = ["grub-install", "--target=x86_64-efi",
+                   "--efi-directory=" + root + "/boot/efi",
+                   "--boot-directory=" + root + "/boot"]
+            if not plan.get("dual_boot"):
+                cmd.append("--removable")
+            run_cmd(cmd, log=log)
         else:
             run_cmd(["grub-install", "--target=i386-pc",
                      "--boot-directory=" + root + "/boot", disk], log=log)
@@ -1068,7 +1255,7 @@ def selftest():
           all(p["role"] != "bios_grub" for p in bios["partitions"]))
 
     # v0.2: install, downloads, apps
-    check("installer version is 0.2", VERSION == "0.2")
+    check("installer version is 0.3", VERSION == "0.3")
     cfg = three_door_grub_cfg("vmlinuz-7.3.3-vaca1",
                               "initrd.img-7.3.3-vaca1")
     check("grub.cfg has the three Vaca doors",
@@ -1135,6 +1322,68 @@ def selftest():
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
+    # v0.3: dual boot
+    sec = 512
+    win_start = 2048 + 512 * 1024 * 1024 // sec
+    ddisk = {"path": "/dev/sda", "size": 500 * 1024**3, "sector": sec,
+             "rm": False, "partitions": [
+                 {"name": "sda1", "path": "/dev/sda1",
+                  "size": 512 * 1024 * 1024, "start": 2048,
+                  "fstype": "vfat", "label": "EFI", "parttype": "esp",
+                  "mountpoints": []},
+                 {"name": "sda2", "path": "/dev/sda2",
+                  "size": 100 * 1024**3, "start": win_start,
+                  "fstype": "ntfs", "label": "Windows",
+                  "parttype": "microsoft", "mountpoints": []},
+                 ]}
+    dr = free_regions(ddisk)
+    check("dual boot: free space is found after the other partitions",
+          len(dr) == 1 and
+          abs(dr[0][0] - (win_start * sec + 100 * 1024**3)) < sec)
+    dp = build_plan(ddisk, True, dual_boot=True)
+    roles = [x["role"] for x in dp.get("partitions", [])]
+    check("dual boot: no new ESP is made; the old ESP is kept",
+          not dp.get("errors") and "esp" not in roles and
+          dp.get("esp_device") == "/dev/sda1" and dp.get("keep_esp"))
+    check("dual boot: root goes in the free space",
+          "root" in roles and dp["partitions"][-1]["size"] > 300 * 1024**3
+          and dp.get("free_start") == dr[0][0])
+    dcfg = sfdisk_script(dp)
+    check("dual boot: sfdisk script has no new table header",
+          "label:" not in dcfg and "start=%d" % (dr[0][0] // sec)
+          in dcfg)
+    check("dual boot: commands append and do not wipe the disk",
+          any("sfdisk --append" in c for c in dp["commands"]) and
+          not any("--wipe" in c for c in dp["commands"]))
+    full = dict(ddisk)
+    full["partitions"] = [dict(ddisk["partitions"][0],
+                               size=499 * 1024**3)]
+    dfull = build_plan(full, True, dual_boot=True)
+    check("dual boot: no free space is an error",
+          any("free" in e for e in dfull["errors"]))
+    td2 = tempfile.mkdtemp()
+    try:
+        mb = os.path.join(td2, "EFI/Microsoft/Boot")
+        os.makedirs(mb)
+        open(os.path.join(mb, "bootmgfw.efi"), "wb").write(b"x")
+        ent = other_os_grub_entries([], True, td2)
+        check("dual boot: Windows is added to the GRUB menu",
+              "Windows Boot Manager" in ent and
+              "bootmgfw.efi" in ent)
+        cfg2 = three_door_grub_cfg("vmlinuz-7.3.3-vaca1",
+                                   "initrd.img-7.3.3-vaca1", extra=ent)
+        check("dual boot: grub.cfg has the doors and the other system",
+              cfg2.count("menuentry") == 4 and
+              "vaca.door=desktop" in cfg2 and
+              "Windows Boot Manager" in cfg2)
+        gen = other_os_grub_entries(
+            [{"path": "/dev/sda2", "fstype": "ntfs",
+              "label": "Windows"}], True, "")
+        check("dual boot: a fallback GRUB entry is made",
+              "Windows" in gen and "chainloader +1" in gen)
+    finally:
+        shutil.rmtree(td2, ignore_errors=True)
+
     print("\n%d passed, %d failed" % (ok, bad))
     return 0 if bad == 0 else 1
 
@@ -1167,6 +1416,17 @@ def show_plan(plan):
     print("Vaca OS install plan  (version %s)" % plan.get("version", "?"))
     print("  boot mode    : %s" % plan.get("mode", "?"))
     print("  table        : %s" % plan.get("table", "?"))
+    if plan.get("dual_boot"):
+        print("  dual boot    : keep other systems, "
+              "Vaca OS in %.1f GiB free space at %.1f GiB" % (
+                  int(plan.get("free_size") or 0) / 1024**3,
+                  int(plan.get("free_start") or 0) / 1024**3))
+        if plan.get("esp_device"):
+            print("  keep ESP     : %s" % plan.get("esp_device"))
+        for o in plan.get("other_os") or []:
+            print("  other system : %s  %s  label=%s" % (
+                o.get("path"), o.get("fstype") or "-",
+                o.get("label") or "-"))
     print("  disk         : %s" % plan.get("disk", "?"))
     print("  partition layout:")
     for p in plan.get("partitions", []):
@@ -1279,6 +1539,15 @@ def gui(plan_path=PLAN_PATH):
         gpt_chk.set_visible(False)
     boot_page.pack_start(gpt_chk, False, False, 0)
 
+    dual_chk = Gtk.CheckButton(
+        label="Dual boot: keep other systems and add them to the GRUB menu")
+    dual_chk.set_active(False)
+    dual_chk.set_tooltip_text(
+        "The other systems stay on the disk. Vaca OS goes in free space, "
+        "reuses the existing EFI System Partition, and adds the other "
+        "systems to the GRUB boot menu.")
+    boot_page.pack_start(dual_chk, False, False, 0)
+
     boot_row = Gtk.Box(spacing=8)
     boot_chk = Gtk.CheckButton(label="Separate /boot partition (ext4), MiB:")
     boot_spin = Gtk.SpinButton.new_with_range(256, 8192, 64)
@@ -1338,10 +1607,15 @@ def gui(plan_path=PLAN_PATH):
             boot_mib=int(boot_spin.get_value()),
             swap_mib=int(swap_spin.get_value()),
             root_label=root_entry.get_text(),
-            gpt_table=(gpt_chk.get_active() and not s["uefi"]))
-        device_paths(d["path"], p)
+            gpt_table=(gpt_chk.get_active() and not s["uefi"]),
+            dual_boot=dual_chk.get_active())
+        if not p.get("dual_boot"):
+            device_paths(d["path"], p)
         p["commands"] = full_commands(p)
-        lines = ["boot mode: %s   table: %s" % (p["mode"], p["table"])]
+        lines = ["boot mode: %s   table: %s%s" % (
+            p["mode"], p["table"],
+            "   DUAL BOOT (keep other systems)" if p.get("dual_boot")
+            else "")]
         for x in p["partitions"]:
             lines.append("%s  %-10s %7.2f GiB  %-5s mount=%-10s label=%s%s" % (
                 x["device"], x["role"], x["size"] / 1024**3,
@@ -1362,6 +1636,7 @@ def gui(plan_path=PLAN_PATH):
         w.connect(sig, refresh_boot)
     boot_chk.connect("toggled", refresh_boot)
     gpt_chk.connect("toggled", refresh_boot)
+    dual_chk.connect("toggled", refresh_boot)
     refresh_boot()
 
     # --- page 2: apps ---
@@ -1435,6 +1710,7 @@ def gui(plan_path=PLAN_PATH):
             swap_mib=int(swap_spin.get_value()),
             root_label=root_entry.get_text(),
             gpt_table=(gpt_chk.get_active() and not s["uefi"]),
+            dual_boot=dual_chk.get_active(),
             apps=[aid for aid, cb in app_checks.items() if cb.get_active()],
             llm_mode="server" if rb_srv.get_active() else "baremetal",
             llm_server=srv_entry.get_text())
@@ -1479,16 +1755,29 @@ def gui(plan_path=PLAN_PATH):
             sum_status.set_markup(
                 "<span foreground='#c0392b'>Fix the errors first.</span>")
             return
-        dlg = Gtk.MessageDialog(
-            transient_for=win, modal=True,
-            message_type=Gtk.MessageType.WARNING,
-            buttons=Gtk.ButtonsType.NONE,
-            text="Erase %s and install Vaca OS?" % p["disk"])
-        dlg.format_secondary_text(
-            "All data on %s will be lost. The disk layout, the apps and the "
-            "Vaca LLM choice in this plan are used." % p["disk"])
-        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dlg.add_button("Erase and install", Gtk.ResponseType.OK)
+        if p.get("dual_boot"):
+            dlg = Gtk.MessageDialog(
+                transient_for=win, modal=True,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.NONE,
+                text="Install Vaca OS beside the other systems on %s?"
+                % p["disk"])
+            dlg.format_secondary_text(
+                "Only the free space on %s is used. The other systems stay "
+                "on the disk and are added to the GRUB boot menu." % p["disk"])
+            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dlg.add_button("Install", Gtk.ResponseType.OK)
+        else:
+            dlg = Gtk.MessageDialog(
+                transient_for=win, modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.NONE,
+                text="Erase %s and install Vaca OS?" % p["disk"])
+            dlg.format_secondary_text(
+                "All data on %s will be lost. The disk layout, the apps and "
+                "the Vaca LLM choice in this plan are used." % p["disk"])
+            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dlg.add_button("Erase and install", Gtk.ResponseType.OK)
         resp = dlg.run()
         dlg.destroy()
         if resp != Gtk.ResponseType.OK:
@@ -1593,6 +1882,9 @@ def main(argv=None):
     p.add_argument("--bios", action="store_true", help="plan for Legacy BIOS")
     p.add_argument("--gpt", action="store_true",
                    help="use GPT on Legacy BIOS (adds 1 MiB bios_grub)")
+    p.add_argument("--dual-boot", action="store_true",
+                   help="keep the other systems, use free space, "
+                        "add them to the GRUB menu")
     p.add_argument("--esp-mib", type=int, default=DEFAULT_ESP_MIB)
     p.add_argument("--separate-boot", action="store_true")
     p.add_argument("--boot-mib", type=int, default=DEFAULT_BOOT_MIB)
@@ -1638,8 +1930,11 @@ def main(argv=None):
             print("apply needs root: run it with sudo", file=sys.stderr)
             return 2
         if not args.yes:
-            ans = input("Type YES to erase %s and install Vaca OS: "
-                        % plan.get("disk"))
+            ask = ("Type YES to install Vaca OS beside the other systems "
+                   "on %s: " % plan.get("disk")) if plan.get("dual_boot") \
+                else ("Type YES to erase %s and install Vaca OS: "
+                      % plan.get("disk"))
+            ans = input(ask)
             if ans.strip() != "YES":
                 print("stopped; nothing was changed")
                 return 1
@@ -1686,7 +1981,7 @@ def main(argv=None):
             separate_boot=args.separate_boot, boot_mib=args.boot_mib,
             swap_mib=args.swap_mib, root_label=args.root_label,
             gpt_table=args.gpt, apps=sel, llm_mode=args.llm_mode,
-            llm_server=args.llm_server)
+            llm_server=args.llm_server, dual_boot=args.dual_boot)
         rc = show_plan(plan)
         if args.save and not plan.get("errors"):
             save_plan(plan)
