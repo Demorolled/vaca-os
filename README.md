@@ -90,7 +90,7 @@ first login.
 ## Files
 
 - `vaca-os-installer` — the installer (Python 3; GTK3 window and CLI).
-- `tools/export-vaca-os-20261221.sh` — makes the rootfs, home and Windows-app
+- `tools/export-vaca-os-20261222.sh` — makes the rootfs, home and Windows-app
   archives from a running Vaca OS, for upload to Hugging Face.
 - `docs/APPS.md` — app list and the bare-metal / server split.
 - `apps/` — source of the 28 corrected Vaca mini apps (GTK3, Python 3).
@@ -102,6 +102,7 @@ first login.
 
 - The archives on Hugging Face hold no user data, no mail settings and no SSH
   keys.
-- The rootfs is a copy of the running Vaca OS system, made 2026-12-21.
+- The rootfs is a copy of the running Vaca OS system, made 2026-12-22.
+  Includes the Jennifer chat call name and the fixed mini apps.
 - Server setup pages (server role, model volume) and the thin client are not
   in this version.
