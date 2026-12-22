@@ -54,9 +54,9 @@ HF_OS_BASE = "https://huggingface.co/datasets/StevenWoods/vaca-os/resolve/main/"
 HF_LLM_BASE = "https://huggingface.co/StevenWoods/vaca-llm/resolve/main/"
 OS_FILES = {
     "rootfs": ("vaca-os-rootfs-20261221.tar.zst",
-               "2ccaa17b00d586afe926f7b201037abcb053494cb22a0f55894efeab04b031c5"),
+               "06d0bc95a1546877431fd0092a4902e8c4a6e2dbbdfd3aa8c8d84c838c7a60b2"),
     "home":   ("vaca-os-home-20261221.tar.zst",
-               "dbc230ff8f037cdbebf51378d7fe61c48ebca921dc351f117181baf361c01b1e"),
+               "832081904ef3bb835d868a4bfe602648654279f0de373a0ea1447f8e5dcf4102"),
     "winapp": ("vaca-os-winapp-20261221.tar.zst",
                "815d4527c40dbcfba5bea5cfa4f564a6ad3f5dfadce7092fab318c34d66017f2"),
 }
@@ -86,7 +86,7 @@ VACA_APP_CHECKS = {
     "vaca-settings": "usr/local/bin/vaca-settings",
     "vaca-chat": "usr/local/bin/vaca-chat",
     "vaca-dictate": "usr/local/bin/vassist-dictate",
-    "vaca-passwords": "usr/local/bin/vaca-passwords-window",
+    "vaca-passwords": "usr/local/bin/vassist-passwords-window",
     "vaca-repair": "usr/local/bin/vaca-repair",
     "vaca-mini-apps": "home/vaca/.local/share/vaca-apps",
 }
@@ -244,7 +244,8 @@ def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
         add("swap", mib_to_bytes(swap_mib), "swap", "[swap]", "VACASWAP",
             "swap")
     used = sum(p["size"] for p in parts)
-    rest = size - used
+    # sfdisk_script starts the first partition at 1 MiB (sector 2048)
+    rest = size - used - mib_to_bytes(1)
     if rest < gib_to_bytes(MIN_ROOT_GIB):
         errors.append("not enough space for root: %d GiB free, %d GiB needed"
                       % (rest // gib_to_bytes(1), MIN_ROOT_GIB))
@@ -266,7 +267,7 @@ def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
         elif p["role"] == "boot":
             fstab.append("LABEL=VACABOOT /boot ext4 defaults 0 2")
         elif p["role"] == "swap":
-            fstab.append("/swapfile none swap sw 0 0")
+            fstab.append("LABEL=%s none swap sw 0 0" % p["label"])
     return {
         "version": VERSION,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -699,9 +700,13 @@ def apply_plan(plan, *, rootfs_path="", cache_dir="/var/tmp/vaca-install",
                     "::1\tlocalhost ip6-localhost\nff02::1\tip6-allnodes\n"
                     "ff02::2\tip6-allrouters\n")
         mid = os.path.join(root, "etc/machine-id")
-        if not os.path.exists(mid):
-            with open(mid, "w") as f:
-                f.write(os.urandom(16).hex() + "\n")
+        new_id = os.urandom(16).hex() + "\n"
+        with open(mid, "w") as f:
+            f.write(new_id)
+        dbus_id = os.path.join(root, "var/lib/dbus/machine-id")
+        if os.path.isdir(os.path.dirname(dbus_id)):
+            with open(dbus_id, "w") as f:
+                f.write(new_id)
         if os.path.exists("/etc/resolv.conf"):
             shutil.copy("/etc/resolv.conf",
                         os.path.join(root, "etc/resolv.conf"))
@@ -832,6 +837,7 @@ def apply_plan(plan, *, rootfs_path="", cache_dir="/var/tmp/vaca-install",
                           "etc/systemd/system/vaca-firstboot.service"),
                           "w") as f:
                     f.write(FIRSTBOOT_UNIT)
+                os.makedirs(os.path.join(root, "etc/vaca"), exist_ok=True)
                 with open(os.path.join(root, "etc/vaca/firstboot-apps"),
                           "w") as f:
                     f.write("\n".join(firstboot) + "\n")
@@ -984,6 +990,9 @@ def selftest():
     check("swap is added when asked",
           any(p["role"] == "swap" and p["fstype"] == "swap"
               for p in sw["partitions"]))
+    check("swap partition gets a fstab line by label",
+          "LABEL=VACASWAP none swap sw 0 0" in sw["fstab"] and
+          not any("/swapfile" in l for l in sw["fstab"]))
     tiny = boot_plan({"path": "/dev/sdx", "size": 4 * 1024**3, "rm": False},
                      True)
     check("small disk is an error", tiny["errors"] != [])
@@ -1009,6 +1018,19 @@ def selftest():
           'name="VACAOS"' in sfdisk_script(p))
     check("MBR sfdisk script marks root bootable",
           "bootable" in sfdisk_script(bios) and "type=83" in sfdisk_script(bios))
+    # the layout must fit the disk (first partition starts at 1 MiB)
+    for tag, pl, dsize in (("UEFI", uefi, 500 * 1024**3),
+                           ("BIOS", bios, 500 * 1024**3),
+                           ("swap", sw, 500 * 1024**3)):
+        sec = sfdisk_script(pl)
+        total = 2048
+        fits = True
+        for line in sec.splitlines()[1:]:
+            kv = dict(x.strip().split("=", 1) for x in line.split(",")
+                      if "=" in x)
+            total = int(kv["start"]) + int(kv["size"])
+        check("sfdisk layout fits the disk (%s)" % tag,
+              total <= dsize // 512)
     check("BIOS + GPT sfdisk script has the bios_grub type",
           "21686148" in sfdisk_script(gpt_b))
     check("BIOS + GPT sfdisk script has no bootable flag",
