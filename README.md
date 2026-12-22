@@ -93,6 +93,7 @@ first login.
 - `tools/export-vaca-os-20261222.sh` — makes the rootfs, home and Windows-app
   archives from a running Vaca OS, for upload to Hugging Face.
 - `docs/APPS.md` — app list and the bare-metal / server split.
+- `docs/APP-LIST.md` — complete list of all apps added to Vaca OS.
 - `apps/` — source of the 28 corrected Vaca mini apps (GTK3, Python 3).
   The copy on the box is at `~/.local/share/vaca-apps/<id>/<id>.py`.
   Launchers for them live in `~/Desktop/stuff`; fixed 2026-12-22
