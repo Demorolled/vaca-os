@@ -1,0 +1,1678 @@
+#!/usr/bin/env python3
+"""vaca-os-installer — install Vaca OS on a disk, with Ubuntu-style pages.
+
+    vaca-os-installer                 open the window (default)
+    vaca-os-installer gui             same
+    vaca-os-installer scan            show disks, partitions and boot mode
+    vaca-os-installer plan [options]  show the boot plan and the commands
+    vaca-os-installer apps            list the apps a person can preinstall
+    vaca-os-installer selftest        offline checks, no disk is touched
+
+Pages (copied from the Ubuntu desktop installer order):
+
+1. Boot and disk — choose the disk, then the boot partitions:
+   - UEFI: an EFI System Partition (FAT32, /boot/efi, 538 MiB or more)
+   - Legacy BIOS + GPT: a 1 MiB BIOS boot partition (bios_grub flag)
+   - Legacy BIOS + MBR: the boot flag goes on the root partition
+   - optional separate /boot (ext4), optional swap, root (ext4, LABEL=VACAOS)
+   - the bootloader disk
+2. Applications — pick the apps to preinstall. Vaca Control Panel is listed.
+3. Vaca LLM — run the model on this machine (bare metal) or on the server.
+4. Summary — save the plan, or start the install.
+
+    vaca-os-installer apply --yes  install Vaca OS on the disk in the plan
+                                   (needs root; erases the target disk)
+
+The root filesystem, the home template, the Windows apps and the LLM come
+from Hugging Face. The URL and the SHA256 of each file are checked.
+
+State: ~/.config/vaca/install-plan.json
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+VERSION = "0.2"
+PLAN_PATH = os.path.join(os.path.expanduser("~"), ".config", "vaca",
+                         "install-plan.json")
+MIN_ESP_MIB = 538            # subiquity uses 538 MiB as the ESP minimum
+DEFAULT_ESP_MIB = 1024
+DEFAULT_BOOT_MIB = 1024
+BIOS_GRUB_MIB = 1
+MIN_ROOT_GIB = 16            # Vaca OS base image is about 12 GiB
+ROOT_LABEL = "VACAOS"
+DEFAULT_PASSWORD = "gemini101"
+
+# Downloads: the OS files and the LLM are on Hugging Face.
+HF_OS_BASE = "https://huggingface.co/datasets/StevenWoods/vaca-os/resolve/main/"
+HF_LLM_BASE = "https://huggingface.co/StevenWoods/vaca-llm/resolve/main/"
+OS_FILES = {
+    "rootfs": ("vaca-os-rootfs-20261221.tar.zst",
+               "2ccaa17b00d586afe926f7b201037abcb053494cb22a0f55894efeab04b031c5"),
+    "home":   ("vaca-os-home-20261221.tar.zst",
+               "dbc230ff8f037cdbebf51378d7fe61c48ebca921dc351f117181baf361c01b1e"),
+    "winapp": ("vaca-os-winapp-20261221.tar.zst",
+               "815d4527c40dbcfba5bea5cfa4f564a6ad3f5dfadce7092fab318c34d66017f2"),
+}
+LLM_FILES = [
+    # file                                      where under models/  sha256
+    ("qwen7b-vaca-tone5-q4_k_m.gguf", "",
+     "60e05f2100071479f596b964f89f510f057ce397ea22f2833a0cfe029bfc2463"),
+    ("next5-lora.gguf", "adapters",
+     "69fcb77b46f3abf374b5aa3de5b0c82a723bc6694739600a73f6c7ea5f94227a"),
+    ("SmolVLM2-256M-Video-Instruct-Q8_0.gguf", "vision",
+     "1202d1c54493bddff5b0ecbc36fcb7520ff720b9fa3d7224aeb293581f90529a"),
+    ("mmproj-SmolVLM2-256M-Video-Instruct-Q8_0.gguf", "vision",
+     "05d5751132244a6ebd64cba9b34898c0d874b2cb78159d758e1d4da3aad91581"),
+]
+# App id -> install method. Vaca apps are in the rootfs; these are added.
+APT_APPS = {
+    "libreoffice": ["libreoffice"],
+    "gimp": ["gimp"],
+    "vlc": ["vlc"],
+    "obs-studio": ["obs-studio"],
+    "code": ["code"],
+}
+SNAP_APPS = {"firefox": "firefox"}            # installed at first boot
+WINE_APPS = ("notepadpp", "sevenzip")         # from the winapp archive
+SERVER_ONLY_APPS = ("comfyui", "open-webui")  # server setup, not this client
+VACA_APP_CHECKS = {
+    "vaca-settings": "usr/local/bin/vaca-settings",
+    "vaca-chat": "usr/local/bin/vaca-chat",
+    "vaca-dictate": "usr/local/bin/vassist-dictate",
+    "vaca-passwords": "usr/local/bin/vaca-passwords-window",
+    "vaca-repair": "usr/local/bin/vaca-repair",
+    "vaca-mini-apps": "home/vaca/.local/share/vaca-apps",
+}
+
+# The apps page. "where" follows VACA-OS-APPS.md: BM = bare metal, SRV = server.
+APPS = [
+    # id                  name                         source  where  default
+    ("vaca-settings",     "Vaca Control Panel",        "vaca", "BM", True),
+    ("vaca-chat",         "Vaca Chat",                 "vaca", "BM", True),
+    ("vaca-dictate",      "Vaca Dictation",            "vaca", "BM", True),
+    ("vaca-passwords",    "Vaca Passwords",            "vaca", "BM", True),
+    ("vaca-repair",       "Vaca Repair",               "vaca", "BM", True),
+    ("vaca-mini-apps",    "Vaca mini apps (32 tools)", "vaca", "BM", True),
+    ("firefox",           "Firefox",                   "snap", "BM", True),
+    ("libreoffice",       "LibreOffice",               "apt",  "BM", False),
+    ("gimp",              "GIMP",                      "apt",  "BM", False),
+    ("vlc",               "VLC media player",          "apt",  "BM", False),
+    ("obs-studio",        "OBS Studio",                "apt",  "BM", False),
+    ("code",              "Visual Studio Code",        "apt",  "BM", False),
+    ("notepadpp",         "Notepad++ (Windows app)",   "wine", "BM", False),
+    ("sevenzip",          "7-Zip (Windows app)",       "wine", "BM", False),
+    ("comfyui",           "ComfyUI (GPU image maker)", "vaca", "SRV", False),
+    ("open-webui",        "Open WebUI",                "vaca", "SRV", False),
+]
+APP_BY_ID = {a[0]: a for a in APPS}
+
+LLM_MODES = {
+    "baremetal": "Run the Vaca LLM on this machine. Faster answer time. Uses "
+                 "this machine's GPU and memory.",
+    "server": "Run the Vaca LLM on the Vaca server. Frees this machine's GPU "
+              "and memory. Answer time depends on the network.",
+}
+
+
+# ---------------------------------------------------------------- disk scan
+
+def is_uefi():
+    return os.path.isdir("/sys/firmware/efi")
+
+
+def run_lsblk():
+    """Return lsblk JSON as a dict. Empty dict if lsblk is missing."""
+    try:
+        out = subprocess.run(
+            ["lsblk", "-J", "-b", "-o",
+             "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,PARTTYPE,MODEL,RM,TRAN,"
+             "LOG-SEC,MOUNTPOINTS"],
+            capture_output=True, text=True, timeout=10, check=True).stdout
+        return json.loads(out or "{}")
+    except Exception:
+        return {}
+
+
+def disks_from_lsblk(data, skip_removable=True):
+    """Turn lsblk blockdevices into a flat list of whole disks."""
+    disks = []
+    for d in data.get("blockdevices", []):
+        if d.get("type") != "disk":
+            continue
+        rm = bool(d.get("rm"))
+        if rm and skip_removable:
+            continue
+        parts = []
+        for p in (d.get("children") or []):
+            parts.append({
+                "name": p.get("name") or "",
+                "path": p.get("path") or "",
+                "size": int(p.get("size") or 0),
+                "fstype": p.get("fstype") or "",
+                "label": p.get("label") or "",
+                "parttype": p.get("parttype") or "",
+                "mountpoints": [m for m in (p.get("mountpoints") or []) if m],
+            })
+        disks.append({
+            "name": d.get("name") or "",
+            "path": d.get("path") or "/dev/" + (d.get("name") or ""),
+            "size": int(d.get("size") or 0),
+            "sector": int(d.get("log-sec") or 512),
+            "model": (d.get("model") or "").strip(),
+            "rm": rm,
+            "tran": d.get("tran") or "",
+            "fstype": d.get("fstype") or "",
+            "pttype": "gpt" if any(
+                p.get("parttype") for p in parts) else
+                (d.get("pttype") or ""),
+            "partitions": parts,
+        })
+    return disks
+
+
+def scan():
+    return {"uefi": is_uefi(), "disks": disks_from_lsblk(run_lsblk())}
+
+
+# --------------------------------------------------------------- boot plan
+
+def gib_to_bytes(g):
+    return int(g * 1024 * 1024 * 1024)
+
+
+def mib_to_bytes(m):
+    return int(m * 1024 * 1024)
+
+
+def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
+              separate_boot=False, boot_mib=DEFAULT_BOOT_MIB,
+              swap_mib=0, root_label=ROOT_LABEL, gpt_table=False):
+    """Build the partition layout for one whole disk.
+
+    disk is one dict from disks_from_lsblk. Returns a dict with:
+      mode, table, bootloader_disk, partitions, commands, fstab, errors,
+      warnings.
+    """
+    errors, warnings = [], []
+    label = (root_label or ROOT_LABEL).upper()
+    if not label or len(label) > 16:
+        errors.append("root label must be 1 to 16 characters")
+    if not disk:
+        errors.append("no target disk")
+        return {"errors": errors, "warnings": warnings}
+    if disk.get("rm"):
+        errors.append("target disk is removable; pick an internal disk")
+    size = int(disk.get("size") or 0)
+    if size < gib_to_bytes(MIN_ROOT_GIB):
+        errors.append("disk is smaller than %d GiB" % MIN_ROOT_GIB)
+    if sep_boot_bad := (separate_boot and boot_mib < 256):
+        errors.append("/boot must be at least 256 MiB")
+
+    table = "gpt" if (uefi or gpt_table) else "msdos"
+    parts = []
+    n = 1
+
+    def add(role, size, fstype, mount, label_, kind):
+        nonlocal n
+        parts.append({
+            "number": n, "role": role, "size": int(size),
+            "fstype": fstype, "mount": mount, "label": label_, "kind": kind,
+            "boot_flag": False,
+        })
+        n += 1
+
+    if uefi:
+        if esp_mib < MIN_ESP_MIB:
+            errors.append("EFI System Partition must be at least %d MiB"
+                          % MIN_ESP_MIB)
+        add("esp", mib_to_bytes(esp_mib), "vfat", "/boot/efi", "VACAEFI",
+            "esp")
+    elif table == "gpt":
+        add("bios_grub", mib_to_bytes(BIOS_GRUB_MIB), "", "", "",
+            "bios_grub")
+    if separate_boot:
+        add("boot", mib_to_bytes(boot_mib), "ext4", "/boot", "VACABOOT",
+            "linux")
+    if swap_mib:
+        add("swap", mib_to_bytes(swap_mib), "swap", "[swap]", "VACASWAP",
+            "swap")
+    used = sum(p["size"] for p in parts)
+    rest = size - used
+    if rest < gib_to_bytes(MIN_ROOT_GIB):
+        errors.append("not enough space for root: %d GiB free, %d GiB needed"
+                      % (rest // gib_to_bytes(1), MIN_ROOT_GIB))
+    add("root", max(rest, 0), "ext4", "/", label, "linux")
+    if table == "msdos":
+        # MBR boot flag: on /boot when it exists, else on root.
+        flagged = [p for p in parts if p["role"] == "boot"] or [parts[-1]]
+        flagged[0]["boot_flag"] = True
+
+    bootloader_disk = disk.get("path") or ""
+    # Device names are filled in by device_paths(); commands by full_commands().
+    cmds = []
+    fstab = []
+    for p in parts:
+        if p["mount"] == "/":
+            fstab.append("LABEL=%s / ext4 defaults,noatime 0 1" % p["label"])
+        elif p["role"] == "esp":
+            fstab.append("LABEL=VACAEFI /boot/efi vfat umask=0077 0 1")
+        elif p["role"] == "boot":
+            fstab.append("LABEL=VACABOOT /boot ext4 defaults 0 2")
+        elif p["role"] == "swap":
+            fstab.append("/swapfile none swap sw 0 0")
+    return {
+        "version": VERSION,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "mode": "uefi" if uefi else "bios",
+        "table": table,
+        "disk": bootloader_disk,
+        "disk_size": size,
+        "sector": int(disk.get("sector") or 512),
+        "bootloader_disk": bootloader_disk,
+        "partitions": parts,
+        "commands": cmds,
+        "fstab": fstab,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def device_paths(disk_path, plan):
+    """Give each planned partition its /dev name (sda1, nvme0n1p1, ...)."""
+    base = disk_path.rstrip("/")
+    sep = "p" if base and base[-1].isdigit() else ""
+    for p in plan.get("partitions", []):
+        p["device"] = "%s%s%d" % (base, sep, p["number"])
+    return plan
+
+
+GPT_TYPE = {
+    "esp": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+    "bios_grub": "21686148-6449-6E6F-744E-656564454649",
+    "linux": "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+    "swap": "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F",
+}
+MBR_TYPE = {"linux": "83", "swap": "82"}
+
+
+def sfdisk_script(plan):
+    """The sfdisk script that writes the planned partition table."""
+    table = plan.get("table", "gpt")
+    sector = int(plan.get("sector") or 512)
+    lines = ["label: %s" % ("gpt" if table == "gpt" else "dos")]
+    start = 2048 if table == "gpt" else 2048
+    for p in plan.get("partitions", []):
+        size_sec = max(int(p["size"]) // sector, 1)
+        words = ["start=%d" % start, "size=%d" % size_sec]
+        if table == "gpt":
+            words.append("type=%s" % GPT_TYPE.get(p["kind"],
+                                                  GPT_TYPE["linux"]))
+            if p.get("label"):
+                words.append('name="%s"' % p["label"])
+        else:
+            words.append("type=%s" % MBR_TYPE.get(p["kind"], "83"))
+            if p.get("boot_flag"):
+                words.append("bootable")
+        lines.append(", ".join(words))
+        start += size_sec
+    return "\n".join(lines) + "\n"
+
+
+def full_commands(plan):
+    """The command list once the partition devices are known."""
+    uefi = plan.get("mode") == "uefi"
+    disk = plan.get("bootloader_disk") or plan.get("disk") or "/dev/sdX"
+    parts = plan.get("partitions", [])
+    lines = [
+        "cat > /tmp/vaca-layout.sfdisk <<'EOF'",
+        sfdisk_script(plan).rstrip("\n"),
+        "EOF",
+        "sfdisk --wipe always %s < /tmp/vaca-layout.sfdisk" % disk,
+        "partprobe %s" % disk,
+    ]
+    for p in parts:
+        dev = p.get("device", "")
+        if p["role"] == "esp":
+            lines.append("mkfs.vfat -F32 -n %s %s" % (p["label"], dev))
+        elif p["role"] in ("root", "boot"):
+            lines.append("mkfs.ext4 -F -L %s %s" % (p["label"], dev))
+        elif p["role"] == "swap":
+            lines.append("mkswap -L %s %s" % (p["label"], dev))
+    mount = [p["device"] for p in parts if p["role"] == "root"]
+    root = mount[0] if mount else "/dev/sdX2"
+    lines += [
+        "mount %s /mnt/vaca" % root,
+        "# copy the Vaca OS root filesystem to /mnt/vaca",
+        "# write /mnt/vaca/etc/fstab from the fstab lines",
+    ]
+    for p in parts:
+        if p["role"] == "boot" and p.get("device"):
+            lines.append("mount %s /mnt/vaca/boot" % p["device"])
+        if p["role"] == "esp" and p.get("device"):
+            lines.append("mount %s /mnt/vaca/boot/efi" % p["device"])
+    if uefi:
+        lines.append("grub-install --target=x86_64-efi --efi-directory="
+                     "/mnt/vaca/boot/efi --boot-directory=/mnt/vaca/boot")
+    else:
+        lines.append("grub-install --target=i386-pc --boot-directory="
+                     "/mnt/vaca/boot %s" % disk)
+    lines.append("# write grub.cfg: the three Vaca doors (desktop, game, work)")
+    return lines
+
+
+# ------------------------------------------------------------- app choices
+
+def app_choices(selected=None):
+    """Return the catalogue as a list of dicts, with selected flags."""
+    want = set(selected) if selected is not None else {
+        a[0] for a in APPS if a[4]}
+    out = []
+    for aid, name, source, where, default in APPS:
+        out.append({"id": aid, "name": name, "source": source,
+                    "where": where, "default": default,
+                    "selected": aid in want})
+    return out
+
+
+# --------------------------------------------------------- the plan/config
+
+def build_plan(disk=None, uefi=None, *, esp_mib=DEFAULT_ESP_MIB,
+               separate_boot=False, boot_mib=DEFAULT_BOOT_MIB,
+               swap_mib=0, root_label=ROOT_LABEL, gpt_table=False, apps=None,
+               llm_mode="baremetal", llm_server=""):
+    if uefi is None:
+        uefi = is_uefi()
+    plan = boot_plan(disk, uefi, esp_mib=esp_mib,
+                     separate_boot=separate_boot, boot_mib=boot_mib,
+                     swap_mib=swap_mib, root_label=root_label,
+                     gpt_table=gpt_table)
+    if disk:
+        device_paths(disk.get("path") or "", plan)
+    plan["commands"] = full_commands(plan)
+    plan["apps"] = app_choices(apps)
+    if llm_mode not in LLM_MODES:
+        plan.setdefault("errors", []).append("unknown LLM mode: %s"
+                                             % llm_mode)
+        llm_mode = "baremetal"
+    if llm_mode == "server" and not (llm_server or "").strip():
+        plan.setdefault("errors", []).append(
+            "LLM server mode needs a server address")
+    plan["llm"] = {"mode": llm_mode, "server": (llm_server or "").strip()}
+    return plan
+
+
+def save_plan(plan, path=PLAN_PATH):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(plan, f, indent=2)
+    os.replace(tmp, path)
+    return path
+
+
+def load_plan(path=PLAN_PATH):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------- install steps
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def http_fetch(url, dest, expect_sha256=None, log=print):
+    """Download a file (or copy a local one) and check its SHA256."""
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    tmp = dest + ".part"
+    if url.startswith("/") or url.startswith("file://"):
+        src = url[7:] if url.startswith("file://") else url
+        shutil.copyfile(src, tmp)
+    else:
+        import urllib.request
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "vaca-os-installer/" + VERSION})
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            last = 0
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if total and done - last >= 256 * 1024 * 1024:
+                    log("  ... %d / %d MB" % (done // 1048576, total // 1048576))
+                    last = done
+    if expect_sha256 and sha256_file(tmp) != expect_sha256:
+        os.unlink(tmp)
+        raise RuntimeError("SHA256 does not match for %s" % os.path.basename(dest))
+    os.replace(tmp, dest)
+    return dest
+
+
+def run_cmd(cmd, log=print, input_text=None, check=True, capture=False):
+    log("$ " + (cmd if isinstance(cmd, str) else " ".join(cmd)))
+    p = subprocess.run(cmd, shell=isinstance(cmd, str), input=input_text,
+                       capture_output=capture, text=True)
+    if check and p.returncode != 0:
+        raise RuntimeError("command failed (%d): %s" % (p.returncode, cmd))
+    return p
+
+
+def three_door_grub_cfg(kernel, initrd, root_label=ROOT_LABEL):
+    """The Vaca OS grub.cfg: three doors (desktop, game, work)."""
+    head = (
+        "set timeout=10\nset default=0\nset gfxpayload=keep\n"
+        "if loadfont /boot/grub/fonts/unicode.pf2 ; then\n"
+        "    set gfxmode=auto\n    insmod all_video\n"
+        "    insmod gfxterm\n    insmod gfxmenu\n    insmod png\n"
+        "    terminal_output gfxterm\n"
+        "    set theme=/boot/grub/themes/vaca/theme.txt\nfi\n")
+    doors = [
+        ("desktop", "Desktop (normal)"),
+        ("game", "Game (Steam, Proton, services deferred)"),
+        ("work", "Work (office, app + model building)"),
+    ]
+    out = [head]
+    for door, title in doors:
+        out.append('menuentry "vaca-os \u2014 %s" --class %s {\n'
+                   '    linux /boot/%s root=LABEL=%s ro quiet splash '
+                   'loglevel=4 vaca.door=%s console=tty0 console=ttyS0,115200\n'
+                   '    initrd /boot/%s\n}\n' % (
+                       title, door, kernel, root_label, door, initrd))
+    return "\n".join(out)
+
+
+FIRSTBOOT_SCRIPT = """#!/bin/bash
+# vaca-firstboot: install the apps that need snap or the network, once.
+set -u
+LIST=/etc/vaca/firstboot-apps
+[ -f "$LIST" ] || exit 0
+while read -r kind name; do
+  [ -n "$kind" ] || continue
+  case "$kind" in
+    snap)
+      snap wait system seed.loaded || true
+      snap install "$name"
+      ;;
+    apt)
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y "$name"
+      ;;
+  esac
+done < "$LIST"
+rm -f "$LIST"
+systemctl disable vaca-firstboot.service 2>/dev/null || true
+"""
+
+FIRSTBOOT_UNIT = """[Unit]
+Description=Vaca OS first boot app install
+After=network-online.target snapd.seeded.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vaca-firstboot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def patch_modelhost_units(root):
+    """Let the model host run from a normal folder (no vault mount point)."""
+    changed = []
+    base = os.path.join(root, "etc/systemd/system")
+    for dirpath, dirnames, filenames in os.walk(base):
+        if ".bak" in dirpath:
+            continue
+        for fn in filenames:
+            if not (fn.endswith(".service") or fn.endswith(".conf")):
+                continue
+            p = os.path.join(dirpath, fn)
+            if os.path.islink(p):
+                continue
+            try:
+                txt = open(p).read()
+            except Exception:
+                continue
+            lines = txt.splitlines(True)
+            kept = [l for l in lines
+                    if not l.startswith("ConditionPathIsMountPoint=")]
+            if len(kept) != len(lines) or not kept:
+                open(p, "w").write("".join(kept))
+                changed.append(os.path.relpath(p, root))
+    return changed
+
+
+def server_llm_config(server):
+    url = (server or "").strip().rstrip("/")
+    if not url.endswith("/v1"):
+        url += "/v1"
+    return {
+        "default": "vaca-server",
+        "profiles": [{
+            "name": "vaca-server", "kind": "server", "base_url": url,
+            "api_key": "", "model": "vaca-chat-7b", "max_tokens": 512,
+            "context_length": 16384, "temperature": 0.5, "top_p": 0.95,
+            "timeout": 120,
+            "notes": "Vaca LLM on the Vaca server (installer server mode)",
+        }],
+    }
+
+
+def mount_chroot_dirs(root, log=print):
+    for rel, opts in (("dev", ("--bind", "/dev")),
+                      ("proc", ("-t", "proc", "proc")),
+                      ("sys", ("-t", "sysfs", "sys"))):
+        dst = os.path.join(root, rel)
+        os.makedirs(dst, exist_ok=True)
+        subprocess.run(["mount"] + list(opts) + [dst], check=False)
+
+
+def umount_chroot_dirs(root):
+    for rel in ("sys", "proc", "dev"):
+        subprocess.run(["umount", os.path.join(root, rel)], check=False)
+
+
+def apply_plan(plan, *, rootfs_path="", cache_dir="/var/tmp/vaca-install",
+               password=DEFAULT_PASSWORD, log=print, skip_llm=False,
+               skip_apps=False, keep_cache=False):
+    """Write the plan to the target disk: partitions, rootfs, apps, LLM, grub."""
+    if plan.get("errors"):
+        raise RuntimeError("fix the plan errors first: "
+                           + "; ".join(plan["errors"]))
+    disk = plan.get("disk") or plan.get("bootloader_disk") or ""
+    if not disk or not os.path.exists(disk):
+        raise RuntimeError("target disk not found: %s" % disk)
+    uefi = plan.get("mode") == "uefi"
+    parts = plan.get("partitions", [])
+    for p in parts:
+        if not p.get("device"):
+            device_paths(disk, plan)
+    for p in parts:
+        dev = p.get("device", "")
+        if dev and os.path.exists(dev):
+            out = subprocess.run(["lsblk", "-no", "MOUNTPOINT", dev],
+                                 capture_output=True, text=True).stdout.strip()
+            if out:
+                raise RuntimeError("partition is mounted: %s %s" % (dev, out))
+    # never erase the disk the running system is on
+    root_src = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "/"],
+                              capture_output=True, text=True).stdout.strip()
+    if root_src:
+        pk = subprocess.run(["lsblk", "-no", "PKNAME", root_src],
+                            capture_output=True, text=True).stdout.strip()
+        if pk and ("/dev/" + pk) == disk:
+            raise RuntimeError("refusing to erase the disk of the running system")
+
+    root = "/mnt/vaca-install"
+    os.makedirs(root, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
+    mounts = []
+
+    def umount_all():
+        for m in reversed(mounts):
+            subprocess.run(["umount", "-q", m], check=False)
+        subprocess.run(["umount", "-q", root], check=False)
+
+    try:
+        log("== 1. partition layout on %s ==" % disk)
+        run_cmd(["sfdisk", "--wipe", "always", disk], log=log,
+                input_text=sfdisk_script(plan))
+        run_cmd(["partprobe", disk], log=log, check=False)
+        run_cmd(["udevadm", "settle", "--timeout=15"], log=log, check=False)
+        for p in parts:
+            dev = p["device"]
+            for _ in range(30):
+                if os.path.exists(dev):
+                    break
+                time.sleep(1)
+            if not os.path.exists(dev):
+                raise RuntimeError("device did not appear: %s" % dev)
+
+        log("== 2. filesystems ==")
+        for p in parts:
+            dev = p["device"]
+            role = p["role"]
+            label = p.get("label") or ""
+            if role == "esp":
+                run_cmd(["mkfs.vfat", "-F32", "-n", label, dev], log=log)
+            elif role in ("root", "boot"):
+                run_cmd(["mkfs.ext4", "-F", "-L", label, dev], log=log)
+            elif role == "swap":
+                run_cmd(["mkswap", "-L", label, dev], log=log)
+
+        root_dev = next(p["device"] for p in parts if p["role"] == "root")
+        run_cmd(["mount", root_dev, root], log=log)
+        mounts.append(root)
+        for p in parts:
+            if p["role"] == "boot":
+                dst = os.path.join(root, "boot")
+                os.makedirs(dst, exist_ok=True)
+                run_cmd(["mount", p["device"], dst], log=log)
+                mounts.append(dst)
+            elif p["role"] == "esp":
+                dst = os.path.join(root, "boot/efi")
+                os.makedirs(dst, exist_ok=True)
+                run_cmd(["mount", p["device"], dst], log=log)
+                mounts.append(dst)
+
+        log("== 3. root filesystem from Hugging Face ==")
+        fn, want = OS_FILES["rootfs"]
+        arch = rootfs_path or os.path.join(cache_dir, fn)
+        if not (os.path.exists(arch) and sha256_file(arch) == want):
+            if rootfs_path:
+                raise RuntimeError("rootfs file SHA256 does not match: %s"
+                                   % arch)
+            log("  download %s" % (HF_OS_BASE + fn))
+            http_fetch(HF_OS_BASE + fn + "?download=true", arch, want, log=log)
+        run_cmd(["tar", "--numeric-owner", "--acls", "--xattrs",
+                 "-I", "zstd", "-xpf", arch, "-C", root], log=log)
+
+        log("== 4. system files ==")
+        os.makedirs(os.path.join(root, "etc"), exist_ok=True)
+        with open(os.path.join(root, "etc/fstab"), "w") as f:
+            f.write("# written by vaca-os-installer\n"
+                    + "\n".join(plan.get("fstab", [])) + "\n")
+        with open(os.path.join(root, "etc/hostname"), "w") as f:
+            f.write("vaca-os\n")
+        with open(os.path.join(root, "etc/hosts"), "w") as f:
+            f.write("127.0.0.1\tlocalhost\n127.0.1.1\tvaca-os\n\n"
+                    "::1\tlocalhost ip6-localhost\nff02::1\tip6-allnodes\n"
+                    "ff02::2\tip6-allrouters\n")
+        mid = os.path.join(root, "etc/machine-id")
+        if not os.path.exists(mid):
+            with open(mid, "w") as f:
+                f.write(os.urandom(16).hex() + "\n")
+        if os.path.exists("/etc/resolv.conf"):
+            shutil.copy("/etc/resolv.conf",
+                        os.path.join(root, "etc/resolv.conf"))
+
+        mount_chroot_dirs(root, log)
+
+        log("== 5. user and home ==")
+        run_cmd(["chroot", root, "/bin/bash", "-c",
+                 "for g in sudo audio video netdev plugdev cdrom; do "
+                 "getent group $g >/dev/null || groupadd -r $g; done; "
+                 "id vaca >/dev/null 2>&1 || useradd -m -s /bin/bash "
+                 "-G sudo,audio,video,netdev,plugdev,cdrom vaca; "
+                 "echo 'vaca:%s' | chpasswd" % password], log=log)
+        fn, want = OS_FILES["home"]
+        arch = os.path.join(cache_dir, fn)
+        if not (os.path.exists(arch) and sha256_file(arch) == want):
+            log("  download %s" % (HF_OS_BASE + fn))
+            http_fetch(HF_OS_BASE + fn + "?download=true", arch, want, log=log)
+        home_dir = os.path.join(root, "home/vaca")
+        os.makedirs(home_dir, exist_ok=True)
+        run_cmd(["tar", "--numeric-owner", "-I", "zstd", "-xpf", arch,
+                 "-C", home_dir], log=log)
+        uid = run_cmd(["chroot", root, "id", "-u", "vaca"], log=log,
+                      capture=True).stdout.strip()
+        gid = run_cmd(["chroot", root, "id", "-g", "vaca"], log=log,
+                      capture=True).stdout.strip()
+        run_cmd(["chown", "-R", "%s:%s" % (uid, gid), home_dir], log=log)
+
+        log("== 6. Vaca LLM ==")
+        llm = plan.get("llm", {})
+        mode = llm.get("mode", "baremetal")
+        if mode == "server":
+            server = llm.get("server", "")
+            log("  server mode: %s" % server)
+            link = os.path.join(
+                root, "etc/systemd/system/multi-user.target.wants/"
+                "vassist-modelhost.service")
+            if os.path.lexists(link):
+                os.unlink(link)
+            cfgp = os.path.join(home_dir, ".config/vaca/llm.json")
+            os.makedirs(os.path.dirname(cfgp), exist_ok=True)
+            with open(cfgp, "w") as f:
+                json.dump(server_llm_config(server), f, indent=2)
+            os.chown(cfgp, int(uid), int(gid))
+            os.chmod(cfgp, 0o600)
+        else:
+            mods = os.path.join(root, "var/lib/vassist/models")
+            os.makedirs(os.path.join(mods, "adapters"), exist_ok=True)
+            os.makedirs(os.path.join(mods, "vision"), exist_ok=True)
+            gr = run_cmd(["chroot", root, "getent", "group",
+                          "vacavault-models"], log=log, check=False,
+                         capture=True).stdout.strip()
+            mgid = int(gr.split(":")[2]) if gr else 0
+            for fn, sub, sha in LLM_FILES:
+                dst = os.path.join(mods, sub, fn) if sub else os.path.join(
+                    mods, fn)
+                if not (os.path.exists(dst) and sha256_file(dst) == sha):
+                    if skip_llm:
+                        log("  skipped (--skip-llm): %s" % fn)
+                        continue
+                    cache = os.path.join(cache_dir, fn)
+                    if not (os.path.exists(cache) and sha256_file(cache)
+                            == sha):
+                        log("  download %s" % fn)
+                        http_fetch(HF_LLM_BASE + fn + "?download=true",
+                                   cache, sha, log=log)
+                    shutil.move(cache, dst)
+                os.chmod(dst, 0o640)
+                os.chown(dst, 0, mgid)
+            for c in patch_modelhost_units(root):
+                log("  patched %s" % c)
+            link = os.path.join(
+                root, "etc/systemd/system/multi-user.target.wants/"
+                "vassist-modelhost.service")
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            if not os.path.lexists(link):
+                os.symlink("/etc/systemd/system/vassist-modelhost.service",
+                           link)
+
+        log("== 7. apps ==")
+        apps = [a["id"] for a in plan.get("apps", []) if a.get("selected")]
+        for aid in apps:
+            if aid in VACA_APP_CHECKS:
+                if not os.path.exists(os.path.join(root, VACA_APP_CHECKS[aid])):
+                    raise RuntimeError("Vaca app missing in rootfs: %s" % aid)
+        apt_pkgs = []
+        firstboot = []
+        want_winapp = False
+        for aid in apps:
+            if aid in APT_APPS:
+                apt_pkgs += APT_APPS[aid]
+            elif aid in SNAP_APPS:
+                firstboot.append("snap %s" % SNAP_APPS[aid])
+            elif aid in WINE_APPS:
+                want_winapp = True
+            elif aid in SERVER_ONLY_APPS:
+                log("  %s: server app, skipped on this client" % aid)
+        if (apt_pkgs or want_winapp or firstboot) and not skip_apps:
+            if apt_pkgs:
+                log("  apt install: %s" % " ".join(apt_pkgs))
+                run_cmd(["chroot", root, "apt-get", "update", "-qq"],
+                        log=log)
+                run_cmd(["chroot", root, "env",
+                         "DEBIAN_FRONTEND=noninteractive", "apt-get",
+                         "install", "-y", "-qq", "--no-install-recommends"]
+                        + apt_pkgs, log=log)
+            if want_winapp:
+                fn, want = OS_FILES["winapp"]
+                arch = os.path.join(cache_dir, fn)
+                if not (os.path.exists(arch) and sha256_file(arch) == want):
+                    log("  download %s" % fn)
+                    http_fetch(HF_OS_BASE + fn + "?download=true", arch,
+                               want, log=log)
+                share = os.path.join(home_dir, ".local/share/vaca")
+                os.makedirs(share, exist_ok=True)
+                run_cmd(["tar", "--numeric-owner", "-I", "zstd", "-xpf",
+                         arch, "-C", share], log=log)
+                run_cmd(["chown", "-R", "%s:%s" % (uid, gid), share],
+                        log=log)
+            if firstboot:
+                d = os.path.join(root, "usr/local/sbin")
+                os.makedirs(d, exist_ok=True)
+                p = os.path.join(d, "vaca-firstboot")
+                with open(p, "w") as f:
+                    f.write(FIRSTBOOT_SCRIPT)
+                os.chmod(p, 0o755)
+                with open(os.path.join(root,
+                          "etc/systemd/system/vaca-firstboot.service"),
+                          "w") as f:
+                    f.write(FIRSTBOOT_UNIT)
+                with open(os.path.join(root, "etc/vaca/firstboot-apps"),
+                          "w") as f:
+                    f.write("\n".join(firstboot) + "\n")
+                w = os.path.join(root, "etc/systemd/system/"
+                                 "multi-user.target.wants")
+                os.makedirs(w, exist_ok=True)
+                lk = os.path.join(w, "vaca-firstboot.service")
+                if not os.path.lexists(lk):
+                    os.symlink(
+                        "/etc/systemd/system/vaca-firstboot.service", lk)
+                log("  first boot apps: %s" % ", ".join(firstboot))
+        elif skip_apps:
+            log("  skipped (--skip-apps)")
+
+        log("== 8. bootloader ==")
+        boot = os.path.join(root, "boot")
+        kernels = sorted(f for f in os.listdir(boot)
+                         if f.startswith("vmlinuz-"))
+        initrds = sorted(f for f in os.listdir(boot)
+                         if f.startswith("initrd.img-"))
+        if not kernels:
+            raise RuntimeError("no kernel found in the new /boot")
+        rlabel = next((p.get("label") for p in parts
+                       if p["role"] == "root"), ROOT_LABEL)
+        grub_dir = os.path.join(boot, "grub")
+        os.makedirs(grub_dir, exist_ok=True)
+        with open(os.path.join(grub_dir, "grub.cfg"), "w") as f:
+            f.write(three_door_grub_cfg(
+                kernels[-1], initrds[-1] if initrds else "", rlabel))
+        if uefi:
+            run_cmd(["grub-install", "--target=x86_64-efi",
+                     "--efi-directory=" + root + "/boot/efi",
+                     "--boot-directory=" + root + "/boot",
+                     "--removable"], log=log)
+        else:
+            run_cmd(["grub-install", "--target=i386-pc",
+                     "--boot-directory=" + root + "/boot", disk], log=log)
+
+        log("== 9. finish ==")
+        os.makedirs(os.path.join(root, "etc/vaca"), exist_ok=True)
+        rec = dict(plan)
+        rec["installed"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        rec["installer"] = VERSION
+        with open(os.path.join(root, "etc/vaca/install.json"), "w") as f:
+            json.dump(rec, f, indent=2)
+        subprocess.run(["sync"], check=False)
+    finally:
+        umount_chroot_dirs(root)
+        umount_all()
+        if not keep_cache:
+            for fn, _, _ in LLM_FILES:
+                try:
+                    os.unlink(os.path.join(cache_dir, fn))
+                except OSError:
+                    pass
+    log("== done: Vaca OS is on %s ==" % disk)
+    return plan
+
+
+# ----------------------------------------------------------------- selftest
+
+def sample_disks():
+    data = {"blockdevices": [
+        {"name": "sda", "path": "/dev/sda", "size": str(500 * 1024**3),
+         "type": "disk", "model": "TEST SSD", "rm": False, "tran": "sata",
+         "children": [
+             {"name": "sda1", "path": "/dev/sda1", "size": "1024",
+              "fstype": "vfat", "label": "EFI", "parttype": "esp",
+              "mountpoints": ["/boot/efi"]},
+             {"name": "sda2", "path": "/dev/sda2", "size": "1000",
+              "fstype": "ext4", "label": "OLDROOT", "parttype": "linux",
+              "mountpoints": []},
+         ]},
+        {"name": "sdb", "path": "/dev/sdb", "size": str(8 * 1024**3),
+         "type": "disk", "model": "USB", "rm": True, "tran": "usb",
+         "children": []},
+        {"name": "loop0", "path": "/dev/loop0", "size": "100", "type": "loop",
+         "rm": False, "children": []},
+    ]}
+    return data
+
+
+def selftest():
+    ok = 0
+    bad = 0
+
+    def check(name, cond):
+        nonlocal ok, bad
+        if cond:
+            ok += 1
+            print("ok   " + name)
+        else:
+            bad += 1
+            print("FAIL " + name)
+
+    disks = disks_from_lsblk(sample_disks(), skip_removable=False)
+    check("lsblk: only whole disks are listed", len(disks) == 2)
+    check("lsblk: removable disk is marked",
+          disks[1]["path"] == "/dev/sdb" and disks[1]["rm"])
+    check("lsblk: disk table is gpt when parts have parttype",
+          disks[0]["pttype"] == "gpt")
+    check("lsblk: partitions are read",
+          len(disks[0]["partitions"]) == 2 and
+          disks[0]["partitions"][1]["label"] == "OLDROOT")
+    check("lsblk: default skips the removable disk",
+          all(not d["rm"] for d in disks_from_lsblk(sample_disks())))
+
+    big = {"path": "/dev/sda", "size": 500 * 1024**3, "rm": False}
+    uefi = boot_plan(big, True)
+    roles = [p["role"] for p in uefi["partitions"]]
+    check("UEFI: ESP is partition 1", roles[0] == "esp")
+    check("UEFI: ESP is vfat on /boot/efi",
+          uefi["partitions"][0]["fstype"] == "vfat" and
+          uefi["partitions"][0]["mount"] == "/boot/efi")
+    check("UEFI: no bios_grub partition", "bios_grub" not in roles)
+    check("UEFI: root carries LABEL=VACAOS",
+          any(p["role"] == "root" and p["label"] == "VACAOS"
+              for p in uefi["partitions"]))
+    check("UEFI: ESP size is 1 GiB by default",
+          uefi["partitions"][0]["size"] == 1024 * 1024 * 1024)
+    check("UEFI: no errors", uefi["errors"] == [])
+    check("UEFI: fstab has /boot/efi",
+          any("/boot/efi" in l for l in uefi["fstab"]))
+
+    small = boot_plan(big, True, esp_mib=100)
+    check("UEFI: ESP under 538 MiB is an error",
+          any("EFI System Partition" in e for e in small["errors"]))
+    bios = boot_plan(big, False)
+    check("BIOS: msdos root gets the boot flag",
+          bios["table"] == "msdos" and
+          bios["partitions"][-1]["boot_flag"])
+    check("BIOS: no ESP in the layout",
+          all(p["role"] != "esp" for p in bios["partitions"]))
+    gpt_b = boot_plan({"path": "/dev/nvme0n1", "size": 500 * 1024**3,
+                       "rm": False}, False, gpt_table=True)
+    check("BIOS + GPT: a 1 MiB bios_grub partition comes first",
+          gpt_b["table"] == "gpt" and
+          gpt_b["partitions"][0]["role"] == "bios_grub" and
+          gpt_b["partitions"][0]["size"] == 1024 * 1024 and
+          gpt_b["partitions"][0]["fstype"] == "")
+    check("BIOS + GPT: no separate /boot by default",
+          all(p["role"] != "boot" for p in gpt_b["partitions"]))
+    sb = boot_plan(big, True, separate_boot=True, boot_mib=2048)
+    check("UEFI: separate /boot is ext4 and mounted",
+          any(p["role"] == "boot" and p["mount"] == "/boot" and
+              p["size"] == 2048 * 1024 * 1024 for p in sb["partitions"]))
+    check("UEFI: fstab has /boot when separate",
+          any(" /boot " in l for l in sb["fstab"]))
+    sw = boot_plan(big, True, swap_mib=4096)
+    check("swap is added when asked",
+          any(p["role"] == "swap" and p["fstype"] == "swap"
+              for p in sw["partitions"]))
+    tiny = boot_plan({"path": "/dev/sdx", "size": 4 * 1024**3, "rm": False},
+                     True)
+    check("small disk is an error", tiny["errors"] != [])
+    too_much = boot_plan({"path": "/dev/sdy", "size": 20 * 1024**3,
+                          "rm": False}, True, esp_mib=8192,
+                         separate_boot=True, boot_mib=4096,
+                         swap_mib=8192)
+    check("sizes that leave no root space are an error",
+          any("not enough space" in e for e in too_much["errors"]))
+    rem = boot_plan({"path": "/dev/sdb", "size": 64 * 1024**3, "rm": True},
+                    True)
+    check("removable disk is refused as target",
+          any("removable" in e for e in rem["errors"]))
+
+    p = build_plan(big, True, root_label="VACAOS")
+    check("plan has commands", any("grub-install --target=x86_64-efi" in c
+                                   for c in p["commands"]))
+    check("plan has an sfdisk script with the ESP type",
+          any("C12A7328" in c for c in p["commands"]))
+    check("sfdisk script starts at 1 MiB and sets sizes",
+          "start=2048" in sfdisk_script(p) and "size=" in sfdisk_script(p))
+    check("sfdisk script uses name= for GPT labels",
+          'name="VACAOS"' in sfdisk_script(p))
+    check("MBR sfdisk script marks root bootable",
+          "bootable" in sfdisk_script(bios) and "type=83" in sfdisk_script(bios))
+    check("BIOS + GPT sfdisk script has the bios_grub type",
+          "21686148" in sfdisk_script(gpt_b))
+    check("BIOS + GPT sfdisk script has no bootable flag",
+          "bootable" not in sfdisk_script(gpt_b))
+    check("BIOS + msdos sfdisk script is label: dos",
+          sfdisk_script(bios).startswith("label: dos"))
+    check("plan has all apps with defaults",
+          any(a["id"] == "vaca-settings" and a["selected"]
+              for a in p["apps"]))
+    check("Vaca Control Panel is in the app list",
+          any(a["id"] == "vaca-settings" and
+              a["name"] == "Vaca Control Panel" for a in p["apps"]))
+    check("plan LLM default is baremetal",
+          p["llm"]["mode"] == "baremetal")
+    srv = build_plan(big, True, llm_mode="server",
+                     llm_server="http://192.168.1.234:8080")
+    check("LLM server mode is kept",
+          srv["llm"]["mode"] == "server" and
+          srv["llm"]["server"] == "http://192.168.1.234:8080")
+    noaddr = build_plan(big, True, llm_mode="server")
+    check("LLM server mode needs an address",
+          any("server address" in e for e in noaddr["errors"]))
+    sel = build_plan(big, True, apps=["vaca-settings", "firefox"])
+    check("app selection is kept",
+          {a["id"] for a in sel["apps"] if a["selected"]} ==
+          {"vaca-settings", "firefox"})
+    check("device paths are filled (sda -> sda1)",
+          p["partitions"][0]["device"] == "/dev/sda1")
+    nv = boot_plan({"path": "/dev/nvme0n1", "size": 500 * 1024**3,
+                    "rm": False}, True)
+    device_paths("/dev/nvme0n1", nv)
+    check("device paths handle nvme (nvme0n1 -> nvme0n1p1)",
+          nv["partitions"][0]["device"] == "/dev/nvme0n1p1")
+    check("bios grub flag only on GPT (BIOS)",
+          all(p["role"] != "bios_grub" for p in bios["partitions"]))
+
+    # v0.2: install, downloads, apps
+    check("installer version is 0.2", VERSION == "0.2")
+    cfg = three_door_grub_cfg("vmlinuz-7.3.3-vaca1",
+                              "initrd.img-7.3.3-vaca1")
+    check("grub.cfg has the three Vaca doors",
+          cfg.count("menuentry") == 3 and
+          "vaca.door=desktop" in cfg and "vaca.door=game" in cfg and
+          "vaca.door=work" in cfg)
+    check("grub.cfg uses the root label",
+          "root=LABEL=VACAOS" in cfg)
+    check("grub.cfg names the kernel and initrd",
+          "linux /boot/vmlinuz-7.3.3-vaca1 " in cfg and
+          "initrd /boot/initrd.img-7.3.3-vaca1" in cfg)
+    check("OS downloads point at Hugging Face",
+          HF_OS_BASE.startswith("https://huggingface.co/") and
+          HF_LLM_BASE.endswith("/vaca-llm/resolve/main/"))
+    check("OS file checksums are SHA256 hex",
+          all(len(sha) == 64 for _, sha in OS_FILES.values()))
+    check("LLM list has the chat model, adapter, vision",
+          len(LLM_FILES) == 4 and
+          LLM_FILES[0][0] == "qwen7b-vaca-tone5-q4_k_m.gguf" and
+          LLM_FILES[1][0] == "next5-lora.gguf" and
+          LLM_FILES[1][1] == "adapters" and
+          all(len(x[2]) == 64 for x in LLM_FILES))
+    known = {a[0] for a in APPS}
+    check("every app has an install method",
+          all((k in known) for k in list(APT_APPS) + list(SNAP_APPS) +
+              list(WINE_APPS) + list(SERVER_ONLY_APPS) +
+              list(VACA_APP_CHECKS)))
+    check("first boot script installs snap apps",
+          "snap install" in FIRSTBOOT_SCRIPT and
+          "vaca-firstboot" in FIRSTBOOT_UNIT)
+    server_cfg = server_llm_config("http://192.168.1.234:8080")
+    check("server LLM config points at the server",
+          server_cfg["profiles"][0]["base_url"] ==
+          "http://192.168.1.234:8080/v1")
+    check("server LLM config does not double the /v1",
+          server_llm_config("http://srv:8080/v1")
+          ["profiles"][0]["base_url"] == "http://srv:8080/v1")
+    import tempfile
+    td = tempfile.mkdtemp()
+    try:
+        sd = os.path.join(td, "etc/systemd/system")
+        os.makedirs(sd)
+        with open(os.path.join(sd, "vassist-modelhost.service"), "w") as f:
+            f.write("[Unit]\nConditionPathIsMountPoint=/var/lib/vassist/models\n"
+                    "Description=test\n")
+        changed = patch_modelhost_units(td)
+        txt = open(os.path.join(sd, "vassist-modelhost.service")).read()
+        check("modelhost unit mount-point condition is removed",
+              changed == ["etc/systemd/system/vassist-modelhost.service"]
+              and "ConditionPathIsMountPoint" not in txt and
+              "Description=test" in txt)
+        src = os.path.join(td, "a.bin")
+        dst = os.path.join(td, "b.bin")
+        with open(src, "wb") as f:
+            f.write(b"vaca")
+        http_fetch(src, dst, sha256_file(src))
+        check("local fetch copies the file", open(dst, "rb").read() == b"vaca")
+        try:
+            http_fetch(src, dst, "0" * 64)
+            refused = False
+        except RuntimeError:
+            refused = True
+        check("a wrong SHA256 stops the fetch", refused)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+    print("\n%d passed, %d failed" % (ok, bad))
+    return 0 if bad == 0 else 1
+
+
+# ---------------------------------------------------------------------- CLI
+
+def show_scan():
+    s = scan()
+    print("boot mode: %s" % ("UEFI" if s["uefi"] else "Legacy BIOS"))
+    if not s["disks"]:
+        print("no disks found (or lsblk is not available)")
+        return 0
+    for d in s["disks"]:
+        print("\n%s  %s  %.1f GiB  %s%s" % (
+            d["path"], d["model"] or "disk",
+            d["size"] / 1024**3,
+            "removable " if d["rm"] else "",
+            d["tran"]))
+        if not d["partitions"]:
+            print("  (no partitions)")
+        for p in d["partitions"]:
+            print("  %s  %.2f GiB  %-5s label=%-10s %s" % (
+                p["name"], p["size"] / 1024**3,
+                p["fstype"] or "-", p["label"] or "-",
+                ",".join(p["mountpoints"])))
+    return 0
+
+
+def show_plan(plan):
+    print("Vaca OS install plan  (version %s)" % plan.get("version", "?"))
+    print("  boot mode    : %s" % plan.get("mode", "?"))
+    print("  table        : %s" % plan.get("table", "?"))
+    print("  disk         : %s" % plan.get("disk", "?"))
+    print("  partition layout:")
+    for p in plan.get("partitions", []):
+        print("    %d %-10s %8.2f GiB  %-5s mount=%-10s label=%s%s" % (
+            p["number"], p["role"], p["size"] / 1024**3,
+            p["fstype"] or "-", p["mount"] or "-", p["label"] or "-",
+            "  boot" if p.get("boot_flag") else ""))
+    print("  apps:")
+    for a in plan.get("apps", []):
+        print("    [%s] %-34s %-5s %s" % (
+            "x" if a["selected"] else " ", a["name"], a["source"],
+            a["where"]))
+    llm = plan.get("llm", {})
+    print("  Vaca LLM     : %s%s" % (
+        llm.get("mode", "?"),
+        "  " + llm.get("server", "") if llm.get("server") else ""))
+    if plan.get("fstab"):
+        print("  fstab:")
+        for l in plan["fstab"]:
+            print("    " + l)
+    if plan.get("commands"):
+        print("  sfdisk layout:")
+        for l in sfdisk_script(plan).splitlines():
+            print("    " + l)
+        print("  commands (not run by this tool):")
+        for c in plan["commands"]:
+            for l in c.splitlines():
+                print("    " + l)
+    for e in plan.get("errors", []):
+        print("  ERROR: " + e)
+    for w in plan.get("warnings", []):
+        print("  note: " + w)
+    return 0 if not plan.get("errors") else 1
+
+
+# ---------------------------------------------------------------------- GUI
+
+def gui(plan_path=PLAN_PATH):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, GLib
+
+    s = scan()
+    plan_holder = {"disk": None, "uefi": s["uefi"]}
+
+    win = Gtk.Window(title="Install Vaca OS")
+    win.set_default_size(860, 640)
+    win.set_border_width(14)
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    win.add(outer)
+
+    title = Gtk.Label()
+    title.set_markup("<b>Install Vaca OS</b>")
+    title.set_xalign(0)
+    outer.pack_start(title, False, False, 0)
+
+    stack = Gtk.Stack()
+    stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+    outer.pack_start(stack, True, True, 0)
+
+    # --- page 1: boot and disk ---
+    boot_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    stack.add_titled(boot_page, "boot", "Boot and disk")
+
+    mode_lbl = Gtk.Label()
+    mode_lbl.set_xalign(0)
+    mode_lbl.set_markup("Boot mode: <b>%s</b>" % (
+        "UEFI" if s["uefi"] else "Legacy BIOS"))
+    boot_page.pack_start(mode_lbl, False, False, 0)
+
+    row = Gtk.Box(spacing=8)
+    row.pack_start(Gtk.Label(label="Target disk:"), False, False, 0)
+    disk_combo = Gtk.ComboBoxText()
+    for d in s["disks"]:
+        disk_combo.append(d["path"],
+                          "%s  %s  %.0f GiB" % (
+                              d["path"], d["model"] or "disk",
+                              d["size"] / 1024**3))
+    if len(s["disks"]) == 0:
+        disk_combo.append("", "no disk found")
+    disk_combo.set_active(0)
+    row.pack_start(disk_combo, True, True, 0)
+    boot_page.pack_start(row, False, False, 0)
+
+    esp_row = Gtk.Box(spacing=8)
+    esp_lbl = Gtk.Label(label="EFI System Partition (FAT32, /boot/efi):")
+    esp_row.pack_start(esp_lbl, False, False, 0)
+    esp_spin = Gtk.SpinButton.new_with_range(MIN_ESP_MIB, 8192, 64)
+    esp_spin.set_value(DEFAULT_ESP_MIB)
+    esp_row.pack_start(esp_spin, False, False, 0)
+    esp_row.pack_start(Gtk.Label(label="MiB"), False, False, 0)
+    if not s["uefi"]:
+        for w in (esp_lbl, esp_spin):
+            w.set_sensitive(False)
+    boot_page.pack_start(esp_row, False, False, 0)
+
+    bios_lbl = Gtk.Label()
+    bios_lbl.set_xalign(0)
+    bios_lbl.set_text(
+        "Legacy BIOS + GPT adds a 1 MiB BIOS boot partition automatically. "
+        "On MBR the boot flag goes on root.")
+    bios_lbl.set_line_wrap(True)
+    if s["uefi"]:
+        bios_lbl.set_visible(False)
+    boot_page.pack_start(bios_lbl, False, False, 0)
+
+    gpt_chk = Gtk.CheckButton(label="Use GPT partition table (Legacy BIOS)")
+    gpt_chk.set_active(False)
+    if s["uefi"]:
+        gpt_chk.set_visible(False)
+    boot_page.pack_start(gpt_chk, False, False, 0)
+
+    boot_row = Gtk.Box(spacing=8)
+    boot_chk = Gtk.CheckButton(label="Separate /boot partition (ext4), MiB:")
+    boot_spin = Gtk.SpinButton.new_with_range(256, 8192, 64)
+    boot_spin.set_value(DEFAULT_BOOT_MIB)
+    boot_spin.set_sensitive(False)
+    boot_chk.connect("toggled",
+                     lambda b: boot_spin.set_sensitive(b.get_active()))
+    boot_row.pack_start(boot_chk, False, False, 0)
+    boot_row.pack_start(boot_spin, False, False, 0)
+    boot_page.pack_start(boot_row, False, False, 0)
+
+    swap_row = Gtk.Box(spacing=8)
+    swap_row.pack_start(Gtk.Label(label="Swap, MiB (0 = none):"), False,
+                        False, 0)
+    swap_spin = Gtk.SpinButton.new_with_range(0, 65536, 256)
+    swap_spin.set_value(0)
+    swap_row.pack_start(swap_spin, False, False, 0)
+    boot_page.pack_start(swap_row, False, False, 0)
+
+    lab_row = Gtk.Box(spacing=8)
+    lab_row.pack_start(Gtk.Label(label="Root label:"), False, False, 0)
+    root_entry = Gtk.Entry()
+    root_entry.set_text(ROOT_LABEL)
+    root_entry.set_max_length(16)
+    lab_row.pack_start(root_entry, False, False, 0)
+    boot_page.pack_start(lab_row, False, False, 0)
+
+    preview = Gtk.TextView()
+    preview.set_editable(False)
+    preview.set_monospace(True)
+    prev_scroll = Gtk.ScrolledWindow()
+    prev_scroll.set_min_content_height(180)
+    prev_scroll.add(preview)
+    boot_page.pack_start(prev_scroll, True, True, 0)
+
+    err_lbl = Gtk.Label()
+    err_lbl.set_xalign(0)
+    err_lbl.set_line_wrap(True)
+    boot_page.pack_start(err_lbl, False, False, 0)
+
+    def current_disk():
+        aid = disk_combo.get_active_id()
+        for d in s["disks"]:
+            if d["path"] == aid:
+                return d
+        return None
+
+    def refresh_boot(*_):
+        d = current_disk()
+        if not d:
+            preview.get_buffer().set_text("No disk to plan.")
+            err_lbl.set_markup("")
+            return None
+        p = boot_plan(
+            d, s["uefi"], esp_mib=int(esp_spin.get_value()),
+            separate_boot=boot_chk.get_active(),
+            boot_mib=int(boot_spin.get_value()),
+            swap_mib=int(swap_spin.get_value()),
+            root_label=root_entry.get_text(),
+            gpt_table=(gpt_chk.get_active() and not s["uefi"]))
+        device_paths(d["path"], p)
+        p["commands"] = full_commands(p)
+        lines = ["boot mode: %s   table: %s" % (p["mode"], p["table"])]
+        for x in p["partitions"]:
+            lines.append("%s  %-10s %7.2f GiB  %-5s mount=%-10s label=%s%s" % (
+                x["device"], x["role"], x["size"] / 1024**3,
+                x["fstype"] or "-", x["mount"] or "-",
+                x["label"] or "-", "  boot" if x.get("boot_flag") else ""))
+        lines.append("")
+        lines += p.get("commands", [])
+        preview.get_buffer().set_text("\n".join(lines))
+        err_lbl.set_markup(
+            "<span foreground='#c0392b'>%s</span>" % "\n".join(p["errors"])
+            if p["errors"] else "")
+        plan_holder["disk"] = d
+        return p
+
+    for w in (disk_combo, esp_spin, boot_spin, swap_spin, root_entry):
+        sig = "changed" if isinstance(w, Gtk.Entry) else (
+            "changed" if isinstance(w, Gtk.ComboBoxText) else "value-changed")
+        w.connect(sig, refresh_boot)
+    boot_chk.connect("toggled", refresh_boot)
+    gpt_chk.connect("toggled", refresh_boot)
+    refresh_boot()
+
+    # --- page 2: apps ---
+    apps_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    stack.add_titled(apps_page, "apps", "Applications")
+    apps_page.pack_start(Gtk.Label(
+        label="Choose the apps to preinstall on the new system.",
+        xalign=0), False, False, 0)
+    apps_scroll = Gtk.ScrolledWindow()
+    apps_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    apps_scroll.add(apps_box)
+    apps_page.pack_start(apps_scroll, True, True, 0)
+    app_checks = {}
+    for aid, name, source, where, default in APPS:
+        cb = Gtk.CheckButton(label="%s   [%s, %s]" % (
+            name, source, "bare metal" if where == "BM" else "server"))
+        cb.set_active(default)
+        if aid == "vaca-settings":
+            cb.set_tooltip_text("The Vaca Control Panel: machine, apps, LLM, "
+                                "voice, phone, and privacy settings.")
+        apps_box.pack_start(cb, False, False, 0)
+        app_checks[aid] = cb
+
+    # --- page 3: LLM location ---
+    llm_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    stack.add_titled(llm_page, "llm", "Vaca LLM")
+    llm_page.pack_start(Gtk.Label(
+        label="Where should the Vaca LLM run?", xalign=0), False, False, 0)
+    rb_bm = Gtk.RadioButton.new_with_label_from_widget(
+        None, "On this machine (bare metal) - faster answer time")
+    rb_srv = Gtk.RadioButton.new_with_label_from_widget(
+        rb_bm, "On the Vaca server - frees local resources")
+    llm_page.pack_start(rb_bm, False, False, 0)
+    llm_page.pack_start(rb_srv, False, False, 0)
+    bm_note = Gtk.Label(label=LLM_MODES["baremetal"], xalign=0)
+    bm_note.set_line_wrap(True)
+    srv_note = Gtk.Label(label=LLM_MODES["server"], xalign=0)
+    srv_note.set_line_wrap(True)
+    llm_page.pack_start(bm_note, False, False, 0)
+    llm_page.pack_start(srv_note, False, False, 0)
+    srv_row = Gtk.Box(spacing=8)
+    srv_row.pack_start(Gtk.Label(label="Server address:"), False, False, 0)
+    srv_entry = Gtk.Entry()
+    srv_entry.set_placeholder_text("http://192.168.1.234:8080")
+    srv_entry.set_sensitive(False)
+    srv_row.pack_start(srv_entry, True, True, 0)
+    rb_srv.connect("toggled",
+                  lambda b: srv_entry.set_sensitive(b.get_active()))
+    llm_page.pack_start(srv_row, False, False, 0)
+
+    # --- page 4: summary ---
+    sum_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    stack.add_titled(sum_page, "sum", "Summary")
+    sum_view = Gtk.TextView()
+    sum_view.set_editable(False)
+    sum_view.set_monospace(True)
+    sum_scroll = Gtk.ScrolledWindow()
+    sum_scroll.add(sum_view)
+    sum_page.pack_start(sum_scroll, True, True, 0)
+    sum_status = Gtk.Label(xalign=0)
+    sum_page.pack_start(sum_status, False, False, 0)
+
+    def collect():
+        d = plan_holder.get("disk") or current_disk()
+        p = build_plan(
+            d, s["uefi"],
+            esp_mib=int(esp_spin.get_value()),
+            separate_boot=boot_chk.get_active(),
+            boot_mib=int(boot_spin.get_value()),
+            swap_mib=int(swap_spin.get_value()),
+            root_label=root_entry.get_text(),
+            gpt_table=(gpt_chk.get_active() and not s["uefi"]),
+            apps=[aid for aid, cb in app_checks.items() if cb.get_active()],
+            llm_mode="server" if rb_srv.get_active() else "baremetal",
+            llm_server=srv_entry.get_text())
+        return p
+
+    def fill_summary():
+        p = collect()
+        lines = []
+        lines.append("Boot mode : %s  (%s)" % (p.get("mode"), p.get("table")))
+        lines.append("Disk      : %s" % p.get("disk"))
+        for x in p.get("partitions", []):
+            lines.append("  %-10s %7.2f GiB  %-5s mount=%-10s label=%s" % (
+                x["role"], x["size"] / 1024**3, x["fstype"] or "-",
+                x["mount"] or "-", x["label"] or "-"))
+        names = [a["name"] for a in p["apps"] if a["selected"]]
+        lines.append("")
+        lines.append("Apps (%d): %s" % (len(names), ", ".join(names)))
+        lines.append("Vaca LLM  : %s %s" % (
+            p["llm"]["mode"], p["llm"]["server"]))
+        for e in p.get("errors", []):
+            lines.append("ERROR: " + e)
+        sum_view.get_buffer().set_text("\n".join(lines))
+        sum_status.set_text("")
+
+    def on_save(_b):
+        p = collect()
+        if p.get("errors"):
+            sum_status.set_markup(
+                "<span foreground='#c0392b'>Fix the errors first.</span>")
+            return
+        save_plan(p, plan_path)
+        sum_status.set_text("Plan saved: %s  (no disk was changed)"
+                            % plan_path)
+
+    save_btn = Gtk.Button(label="Save plan")
+    save_btn.connect("clicked", on_save)
+    sum_page.pack_start(save_btn, False, False, 0)
+
+    def on_install(_b):
+        p = collect()
+        if p.get("errors"):
+            sum_status.set_markup(
+                "<span foreground='#c0392b'>Fix the errors first.</span>")
+            return
+        dlg = Gtk.MessageDialog(
+            transient_for=win, modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.NONE,
+            text="Erase %s and install Vaca OS?" % p["disk"])
+        dlg.format_secondary_text(
+            "All data on %s will be lost. The disk layout, the apps and the "
+            "Vaca LLM choice in this plan are used." % p["disk"])
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Erase and install", Gtk.ResponseType.OK)
+        resp = dlg.run()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return
+        save_plan(p, plan_path)
+        if os.geteuid() != 0:
+            sum_status.set_text(
+                "Install needs root. Start the installer with: "
+                "sudo vaca-os-installer")
+            return
+        prog = Gtk.Window(title="Installing Vaca OS")
+        prog.set_default_size(760, 480)
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        sw = Gtk.ScrolledWindow()
+        sw.add(tv)
+        prog.add(sw)
+        prog.show_all()
+
+        def log_line(msg):
+            def add():
+                buf = tv.get_buffer()
+                buf.insert(buf.get_end_iter(), msg + "\n")
+                buf.place_cursor(buf.get_end_iter())
+                return False
+            GLib.idle_add(add)
+
+        def worker():
+            try:
+                apply_plan(p, log=log_line)
+                GLib.idle_add(lambda: (sum_status.set_text(
+                    "Install finished on %s." % p["disk"]),
+                    prog.destroy(), False)[-1])
+            except Exception as e:
+                log_line("FAILED: %s" % e)
+                GLib.idle_add(lambda: (sum_status.set_text(
+                    "Install failed: %s" % e), False)[-1])
+        import threading
+        threading.Thread(target=worker, daemon=True).start()
+
+    inst_btn = Gtk.Button(label="Install now")
+    inst_btn.connect("clicked", on_install)
+    sum_page.pack_start(inst_btn, False, False, 0)
+
+    # --- navigation ---
+    nav = Gtk.Box(spacing=8)
+    back_btn = Gtk.Button(label="Back")
+    next_btn = Gtk.Button(label="Next")
+    nav.pack_end(next_btn, False, False, 0)
+    nav.pack_end(back_btn, False, False, 0)
+    outer.pack_end(nav, False, False, 0)
+
+    pages = ["boot", "apps", "llm", "sum"]
+
+    def show(name):
+        stack.set_visible_child_name(name)
+        i = pages.index(name)
+        back_btn.set_sensitive(i > 0)
+        next_btn.set_sensitive(i < len(pages) - 1)
+        if name == "sum":
+            fill_summary()
+
+    def on_back(_b):
+        i = pages.index(stack.get_visible_child_name())
+        if i > 0:
+            show(pages[i - 1])
+
+    def on_next(_b):
+        cur = stack.get_visible_child_name()
+        if cur == "boot":
+            p = refresh_boot()
+            if p and p.get("errors"):
+                return
+        if cur == "llm" and rb_srv.get_active() and \
+                not srv_entry.get_text().strip():
+            srv_entry.grab_focus()
+            return
+        i = pages.index(cur)
+        if i < len(pages) - 1:
+            show(pages[i + 1])
+
+    back_btn.connect("clicked", on_back)
+    next_btn.connect("clicked", on_next)
+    win.connect("destroy", Gtk.main_quit)
+    show("boot")
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Install Vaca OS: boot partitions, apps, LLM location.")
+    sub = ap.add_subparsers(dest="command")
+    sub.add_parser("gui", help="open the window")
+    sub.add_parser("scan", help="show disks and boot mode")
+    sub.add_parser("apps", help="list apps that can be preinstalled")
+    sub.add_parser("selftest", help="offline checks, no disk touched")
+    p = sub.add_parser("plan", help="print a boot plan and save it")
+    p.add_argument("--disk", default="", help="target disk path, e.g. /dev/sda")
+    p.add_argument("--bios", action="store_true", help="plan for Legacy BIOS")
+    p.add_argument("--gpt", action="store_true",
+                   help="use GPT on Legacy BIOS (adds 1 MiB bios_grub)")
+    p.add_argument("--esp-mib", type=int, default=DEFAULT_ESP_MIB)
+    p.add_argument("--separate-boot", action="store_true")
+    p.add_argument("--boot-mib", type=int, default=DEFAULT_BOOT_MIB)
+    p.add_argument("--swap-mib", type=int, default=0)
+    p.add_argument("--root-label", default=ROOT_LABEL)
+    p.add_argument("--apps", default="",
+                   help="comma list of app ids; default = the defaults")
+    p.add_argument("--llm-mode", choices=sorted(LLM_MODES),
+                   default="baremetal")
+    p.add_argument("--llm-server", default="")
+    p.add_argument("--save", action="store_true",
+                   help="write %s" % PLAN_PATH)
+    a = sub.add_parser("apply",
+                       help="install Vaca OS on the disk in the plan (root)")
+    a.add_argument("--plan-file", default=PLAN_PATH)
+    a.add_argument("--rootfs", default="",
+                   help="local rootfs .tar.zst instead of the download")
+    a.add_argument("--cache-dir", default="/var/tmp/vaca-install")
+    a.add_argument("--password", default=DEFAULT_PASSWORD,
+                   help="password for the vaca user")
+    a.add_argument("--yes", action="store_true",
+                   help="do not ask before erasing the disk")
+    a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--skip-llm", action="store_true")
+    a.add_argument("--skip-apps", action="store_true")
+    a.add_argument("--keep-cache", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.command == "apply":
+        plan = load_plan(args.plan_file)
+        if not plan:
+            print("no plan file: %s" % args.plan_file, file=sys.stderr)
+            return 2
+        if plan.get("errors"):
+            print("plan errors: " + "; ".join(plan["errors"]),
+                  file=sys.stderr)
+            return 2
+        show_plan(plan)
+        if args.dry_run:
+            print("\n(dry run: nothing was changed)")
+            return 0
+        if os.geteuid() != 0:
+            print("apply needs root: run it with sudo", file=sys.stderr)
+            return 2
+        if not args.yes:
+            ans = input("Type YES to erase %s and install Vaca OS: "
+                        % plan.get("disk"))
+            if ans.strip() != "YES":
+                print("stopped; nothing was changed")
+                return 1
+        try:
+            apply_plan(plan, rootfs_path=args.rootfs,
+                       cache_dir=args.cache_dir, password=args.password,
+                       skip_llm=args.skip_llm, skip_apps=args.skip_apps,
+                       keep_cache=args.keep_cache)
+        except Exception as e:
+            print("FAILED: %s" % e, file=sys.stderr)
+            return 1
+        return 0
+
+    if args.command == "scan":
+        return show_scan()
+    if args.command == "apps":
+        for a in app_choices():
+            print("%-18s %-34s %-5s %-5s %s" % (
+                a["id"], a["name"], a["source"], a["where"],
+                "default" if a["default"] else ""))
+        return 0
+    if args.command == "selftest":
+        return selftest()
+    if args.command == "plan":
+        d = None
+        s = scan()
+        if args.disk:
+            for x in s["disks"]:
+                if x["path"] == args.disk or x["name"] == args.disk:
+                    d = x
+                    break
+            if d is None:
+                d = {"path": args.disk, "size": 0, "rm": False,
+                     "partitions": []}
+        else:
+            if not s["disks"]:
+                print("no disk found; use --disk PATH", file=sys.stderr)
+                return 2
+            d = s["disks"][0]
+        sel = ([x.strip() for x in args.apps.split(",") if x.strip()]
+               if args.apps else None)
+        plan = build_plan(
+            d, not args.bios, esp_mib=args.esp_mib,
+            separate_boot=args.separate_boot, boot_mib=args.boot_mib,
+            swap_mib=args.swap_mib, root_label=args.root_label,
+            gpt_table=args.gpt, apps=sel, llm_mode=args.llm_mode,
+            llm_server=args.llm_server)
+        rc = show_plan(plan)
+        if args.save and not plan.get("errors"):
+            save_plan(plan)
+            print("\nsaved: %s" % PLAN_PATH)
+        return rc
+    # default: gui
+    return gui()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
