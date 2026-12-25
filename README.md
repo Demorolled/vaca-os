@@ -117,16 +117,24 @@ Not tested live yet: an install beside a real other system.
 
 ## Changes (2026-12-25)
 
+- **This push makes the LLM answer faster.** Two main changes:
+  - **Small helper LLM (speculative decoding).** A second, small LLM
+    (Qwen2.5-0.5B-Instruct) guesses the next words while the main 7B model
+    checks them. This is called speculative decoding. It raises the answer
+    speed from about 52 to about 75-84 tokens/s (about +45%). The draft
+    model is in the Hugging Face LLM download (`draft/`).
+  - **Faster Vaca Chat.** A shorter system prompt sends fewer tokens before
+    the question, so the first word comes sooner. Clock replies read the
+    local clock directly, so `good afternoon` takes about 1 s instead of
+    about 4.9 s.
 - **OS archives 2026-12-25**: new rootfs and home template saved from the
   running Vaca OS. Checksums are in `SHA256SUMS` on Hugging Face.
 - **Installer v0.4**: downloads the 2026-12-25 archives, the next9 LoRA
   adapter and the Qwen2.5-0.5B-Instruct draft model.
-- **LLM on the box**: next9 adapter is live (replaced next5). Speculative
-  decoding uses the small draft model with `--spec-draft-n-max 3`
-  (median ~75 tokens/s, up from ~52 tokens/s).
+- **LLM on the box**: next9 adapter is live (replaced next5). The small
+  helper LLM runs with `--spec-draft-n-max 3` (median ~75 tokens/s, up from
+  ~52 tokens/s).
 - **Vaca Chat**:
-  - Shorter system prompt: topic paragraphs load only when the question
-    needs them. Fewer prompt tokens and faster first word.
   - Speed line shows the server's real prompt and answer speed, not a
     wall-clock estimate.
   - Clock replies read the local clock directly (`good afternoon` now
