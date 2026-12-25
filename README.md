@@ -23,9 +23,9 @@ The installer copies the page order of the Ubuntu desktop installer:
 
 ## Downloads (Hugging Face)
 
-- OS files (rootfs 5.1 GB, home template 41 MB, Windows apps 1.3 GB):
+- OS files (rootfs 7.9 GB, home template 41 MB, Windows apps 1.3 GB):
   https://huggingface.co/datasets/StevenWoods/vaca-os
-- LLM (chat model 4.4 GB, next5 LoRA adapter, vision model):
+- LLM (chat model 4.4 GB, next9 LoRA adapter, draft model, vision model):
   https://huggingface.co/StevenWoods/vaca-llm
 
 The installer checks the SHA256 of every file it downloads.
@@ -70,9 +70,9 @@ Checks with no disk touched:
 4. Makes the user `vaca` and unpacks the home template (desktop settings,
    launchers, wallpapers, mini apps).
 5. Vaca LLM:
-   - **Bare metal** — downloads the chat model, the next5 adapter and the
-     vision model into `/var/lib/vassist/models` and enables
-     `vassist-modelhost.service`.
+   - **Bare metal** — downloads the chat model, the next9 adapter, the
+     Qwen2.5-0.5B draft model and the vision model into
+     `/var/lib/vassist/models` and enables `vassist-modelhost.service`.
    - **Server** — does not download the model; writes
      `~/.config/vaca/llm.json` for the server address and disables the local
      model host.
@@ -87,7 +87,7 @@ Checks with no disk touched:
 The default password for the `vaca` user is `gemini101`. Change it after the
 first login.
 
-## Dual boot (installer v0.3)
+## Dual boot (installer v0.3 and later)
 
 Tick **Dual boot** on the Boot page, or run
 `./vaca-os-installer plan --dual-boot`:
@@ -105,21 +105,49 @@ Not tested live yet: an install beside a real other system.
 ## Files
 
 - `vaca-os-installer` — the installer (Python 3; GTK3 window and CLI).
-- `tools/export-vaca-os-20261222.sh` — makes the rootfs, home and Windows-app
+- `tools/export-vaca-os-20261225.sh` — makes the rootfs, home and Windows-app
   archives from a running Vaca OS, for upload to Hugging Face.
+- `tools/export-vaca-os-20261222.sh` — the older 2026-12-22 export script.
 - `docs/APPS.md` — app list and the bare-metal / server split.
-- `docs/APP-LIST.md` — complete list of all apps added to Vaca OS.
 - `docs/APP-LIST.md` — complete list of all apps added to Vaca OS.
 - `apps/` — source of the 28 corrected Vaca mini apps (GTK3, Python 3).
   The copy on the box is at `~/.local/share/vaca-apps/<id>/<id>.py`.
   Launchers for them live in `~/Desktop/stuff`; fixed 2026-12-22
   (dead and duplicate launchers removed).
 
+## Changes (2026-12-25)
+
+- **OS archives 2026-12-25**: new rootfs and home template saved from the
+  running Vaca OS. Checksums are in `SHA256SUMS` on Hugging Face.
+- **Installer v0.4**: downloads the 2026-12-25 archives, the next9 LoRA
+  adapter and the Qwen2.5-0.5B-Instruct draft model.
+- **LLM on the box**: next9 adapter is live (replaced next5). Speculative
+  decoding uses the small draft model with `--spec-draft-n-max 3`
+  (median ~75 tokens/s, up from ~52 tokens/s).
+- **Vaca Chat**:
+  - Shorter system prompt: topic paragraphs load only when the question
+    needs them. Fewer prompt tokens and faster first word.
+  - Speed line shows the server's real prompt and answer speed, not a
+    wall-clock estimate.
+  - Clock replies read the local clock directly (`good afternoon` now
+    about 1 s, down from about 4.9 s).
+  - Size questions read real sizes from disk.
+  - App install confirm works with shorter names (`steam gaming`).
+- **Auto-repair**: apps that fail to start or die within 20 s open Vaca
+  Repair and write a log note. Launchers run through `vaca-run`.
+- **Resources widget**: new LLM speed row (tokens/s, test every 180 s).
+- **Avatar fix**: `vaca-face` and `vaca-speak` symlinks are now in the
+  rootfs.
+- **Exports**: backup config files (`*.bak-*`) are now left out.
+- **Dory2.0-4B** (optional extra LLM) is off by default. Its model file is
+  not in the public archive.
+
 ## Notes
 
 - The archives on Hugging Face hold no user data, no mail settings and no SSH
   keys.
-- The rootfs is a copy of the running Vaca OS system, made 2026-12-22.
-  Includes the Jennifer chat call name and the fixed mini apps.
+- The rootfs is a copy of the running Vaca OS system, made 2026-12-25.
+  Includes the Jennifer chat call name, the fixed mini apps, the avatar
+  symlinks, and the new chat, repair and LLM setup.
 - Server setup pages (server role, model volume) and the thin client are not
   in this version.

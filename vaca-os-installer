@@ -27,6 +27,9 @@ Dual boot (v0.3): `plan --dual-boot` keeps the other systems on the disk,
 puts Vaca OS in the free space, mounts the existing EFI System Partition
 and adds the other systems to the GRUB boot menu.
 
+v0.4 (2026-12-25): OS archives 2026-12-25, next9 adapter and the
+Qwen2.5-0.5B draft model for speculative decoding.
+
 The root filesystem, the home template, the Windows apps and the LLM come
 from Hugging Face. The URL and the SHA256 of each file are checked.
 
@@ -42,14 +45,14 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.3"
+VERSION = "0.4"
 PLAN_PATH = os.path.join(os.path.expanduser("~"), ".config", "vaca",
                          "install-plan.json")
 MIN_ESP_MIB = 538            # subiquity uses 538 MiB as the ESP minimum
 DEFAULT_ESP_MIB = 1024
 DEFAULT_BOOT_MIB = 1024
 BIOS_GRUB_MIB = 1
-MIN_ROOT_GIB = 16            # Vaca OS base image is about 12 GiB
+MIN_ROOT_GIB = 20            # Vaca OS base image is about 18 GiB
 ROOT_LABEL = "VACAOS"
 DEFAULT_PASSWORD = "gemini101"
 
@@ -57,10 +60,10 @@ DEFAULT_PASSWORD = "gemini101"
 HF_OS_BASE = "https://huggingface.co/datasets/StevenWoods/vaca-os/resolve/main/"
 HF_LLM_BASE = "https://huggingface.co/StevenWoods/vaca-llm/resolve/main/"
 OS_FILES = {
-    "rootfs": ("vaca-os-rootfs-20261222.tar.zst",
-               "862d93801919b5f4a190899f38c661ce13e4327e10bc9bb5a89a9303a1f1f280"),
-    "home":   ("vaca-os-home-20261222.tar.zst",
-               "81a7e45cbdb83d62736a94b3e856d6626a0d493c2867363c682e560bbfa0cddb"),
+    "rootfs": ("vaca-os-rootfs-20261225.tar.zst",
+               "f78000ed8a3ba40d43f6e842e11d4064059f43b450e177bf8c4e933c6b8e17ff"),
+    "home":   ("vaca-os-home-20261225.tar.zst",
+               "f8c195af6e29c9e8fde7124455c442ecb605c5ede7675d3d84a3fee0250bf27d"),
     "winapp": ("vaca-os-winapp-20261221.tar.zst",
                "815d4527c40dbcfba5bea5cfa4f564a6ad3f5dfadce7092fab318c34d66017f2"),
 }
@@ -68,8 +71,10 @@ LLM_FILES = [
     # file                                      where under models/  sha256
     ("qwen7b-vaca-tone5-q4_k_m.gguf", "",
      "60e05f2100071479f596b964f89f510f057ce397ea22f2833a0cfe029bfc2463"),
-    ("next5-lora.gguf", "adapters",
-     "69fcb77b46f3abf374b5aa3de5b0c82a723bc6694739600a73f6c7ea5f94227a"),
+    ("next9-lora.gguf", "adapters",
+     "e2e04a3dc0d97978089e0064f8454f3890f7505adea157df541b885b34cac9b9"),
+    ("qwen2.5-0.5b-instruct-q4_k_m.gguf", "draft",
+     "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"),
     ("SmolVLM2-256M-Video-Instruct-Q8_0.gguf", "vision",
      "1202d1c54493bddff5b0ecbc36fcb7520ff720b9fa3d7224aeb293581f90529a"),
     ("mmproj-SmolVLM2-256M-Video-Instruct-Q8_0.gguf", "vision",
@@ -932,6 +937,7 @@ def apply_plan(plan, *, rootfs_path="", cache_dir="/var/tmp/vaca-install",
         else:
             mods = os.path.join(root, "var/lib/vassist/models")
             os.makedirs(os.path.join(mods, "adapters"), exist_ok=True)
+            os.makedirs(os.path.join(mods, "draft"), exist_ok=True)
             os.makedirs(os.path.join(mods, "vision"), exist_ok=True)
             gr = run_cmd(["chroot", root, "getent", "group",
                           "vacavault-models"], log=log, check=False,
@@ -1255,7 +1261,7 @@ def selftest():
           all(p["role"] != "bios_grub" for p in bios["partitions"]))
 
     # v0.2: install, downloads, apps
-    check("installer version is 0.3", VERSION == "0.3")
+    check("installer version is 0.4", VERSION == "0.4")
     cfg = three_door_grub_cfg("vmlinuz-7.3.3-vaca1",
                               "initrd.img-7.3.3-vaca1")
     check("grub.cfg has the three Vaca doors",
@@ -1272,11 +1278,13 @@ def selftest():
           HF_LLM_BASE.endswith("/vaca-llm/resolve/main/"))
     check("OS file checksums are SHA256 hex",
           all(len(sha) == 64 for _, sha in OS_FILES.values()))
-    check("LLM list has the chat model, adapter, vision",
-          len(LLM_FILES) == 4 and
+    check("LLM list has the chat model, adapter, draft, vision",
+          len(LLM_FILES) == 5 and
           LLM_FILES[0][0] == "qwen7b-vaca-tone5-q4_k_m.gguf" and
-          LLM_FILES[1][0] == "next5-lora.gguf" and
+          LLM_FILES[1][0] == "next9-lora.gguf" and
           LLM_FILES[1][1] == "adapters" and
+          LLM_FILES[2][0] == "qwen2.5-0.5b-instruct-q4_k_m.gguf" and
+          LLM_FILES[2][1] == "draft" and
           all(len(x[2]) == 64 for x in LLM_FILES))
     known = {a[0] for a in APPS}
     check("every app has an install method",
