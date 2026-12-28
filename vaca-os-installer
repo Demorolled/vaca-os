@@ -97,6 +97,7 @@ VACA_APP_CHECKS = {
     "vaca-dictate": "usr/local/bin/vassist-dictate",
     "vaca-passwords": "usr/local/bin/vassist-passwords-window",
     "vaca-repair": "usr/local/bin/vaca-repair",
+    "vaca-app-builder": "usr/local/bin/vaca-app-builder",
     "vaca-mini-apps": "home/vaca/.local/share/vaca-apps",
 }
 
@@ -108,6 +109,7 @@ APPS = [
     ("vaca-dictate",      "Vaca Dictation",            "vaca", "BM", True),
     ("vaca-passwords",    "Vaca Passwords",            "vaca", "BM", True),
     ("vaca-repair",       "Vaca Repair",               "vaca", "BM", True),
+    ("vaca-app-builder",  "Vaca App Builder",          "vaca", "BM", True),
     ("vaca-mini-apps",    "Vaca mini apps (32 tools)", "vaca", "BM", True),
     ("firefox",           "Firefox",                   "snap", "BM", True),
     ("libreoffice",       "LibreOffice",               "apt",  "BM", False),
@@ -1236,6 +1238,9 @@ def selftest():
     check("Vaca Control Panel is in the app list",
           any(a["id"] == "vaca-settings" and
               a["name"] == "Vaca Control Panel" for a in p["apps"]))
+    check("Vaca App Builder is in the app list and on by default",
+          any(a["id"] == "vaca-app-builder" and a["selected"]
+              for a in p["apps"]))
     check("plan LLM default is baremetal",
           p["llm"]["mode"] == "baremetal")
     srv = build_plan(big, True, llm_mode="server",
