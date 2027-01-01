@@ -1,0 +1,797 @@
+#!/usr/bin/env python3
+"""vaca-updater — the signed system updater for Vaca OS.
+
+  vaca-updater status            show the installed version
+  vaca-updater check             look for a newer update on GitHub
+  vaca-updater install [--yes]   download, verify and install it (needs sudo)
+  vaca-updater undo              put back the files changed by the last update (needs sudo)
+  vaca-updater history           list the updates that were installed
+  vaca-updater verify FILE       check a manifest's signature, change nothing
+  vaca-updater selftest          run the checks in a temp dir (no root, no network)
+
+Updates are GitHub Releases on Demorolled/vaca-os. A release holds
+`manifest.json` and a pack file. The manifest states the version, the notes,
+the files and each file's SHA256. It is signed with Mr Woods' key. This tool
+carries the matching public key and refuses a manifest it cannot verify.
+
+An install backs up every file it replaces under /var/lib/vaca-updater/backups,
+so `undo` can put the old files back. Change state lives in
+/var/lib/vaca-updater/state.json.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+REPO = "Demorolled/vaca-os"
+TAG_PREFIX = "vaca-update-"
+BASELINE_VERSION = "2026.12.25"
+ALLOWED_TOP = ("usr/", "etc/", "opt/", "home/")
+
+# The public half of Mr Woods' update signing key (~/.config/vaca-updater/signing-key.pem).
+TRUSTED_PUBKEY = """-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAG/NgjXCWX5pGBHEMCF/Cvsm1v9SM3yGzrL+Xe5v9WkI=
+-----END PUBLIC KEY-----
+"""
+
+
+class UpdateError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- paths
+
+def root_dir():
+    return os.environ.get("VACA_UPDATER_ROOT") or "/"
+
+
+def state_dir():
+    env = os.environ.get("VACA_UPDATER_STATE")
+    if env:
+        return env
+    return os.path.join(root_dir(), "var", "lib", "vaca-updater")
+
+
+def root_path(rel):
+    return os.path.join(root_dir(), rel)
+
+
+def need_root():
+    if os.geteuid() != 0 and root_dir() == "/":
+        raise UpdateError("this step needs root: run it with sudo")
+
+
+def safe_rel(path):
+    if not isinstance(path, str) or not path or len(path) > 400:
+        raise UpdateError("bad path: %r" % (path,))
+    if path.startswith("./"):
+        path = path[2:]
+    if path.startswith("/") or "\\" in path or "\x00" in path:
+        raise UpdateError("bad path: %r" % (path,))
+    parts = path.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise UpdateError("bad path: %r" % (path,))
+    if (parts[0] + "/") not in ALLOWED_TOP:
+        raise UpdateError("path is outside the allowed places: %s" % path)
+    return path
+
+
+def default_owner(rel):
+    parts = rel.split("/")
+    if parts[0] == "home" and len(parts) > 2:
+        try:
+            pw = pwd.getpwnam(parts[1])
+            return pw.pw_uid, pw.pw_gid
+        except KeyError:
+            pass
+    return 0, 0
+
+
+# ---------------------------------------------------------------- hashing / versions
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def version_tuple(v):
+    if not isinstance(v, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)*", v):
+        raise UpdateError("bad version: %r" % (v,))
+    return tuple(int(x) for x in v.split("."))
+
+
+def version_gt(a, b):
+    return version_tuple(a) > version_tuple(b)
+
+
+# ---------------------------------------------------------------- manifest + signature
+
+def canonical(manifest):
+    body = {k: v for k, v in manifest.items() if k != "signature"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def openssl_verify(data, sig, pubkey_pem):
+    with tempfile.TemporaryDirectory(prefix="vaca-updater-") as td:
+        pub = os.path.join(td, "pub.pem")
+        dat = os.path.join(td, "data.bin")
+        sigf = os.path.join(td, "sig.bin")
+        with open(pub, "w", encoding="utf-8") as f:
+            f.write(pubkey_pem)
+        with open(dat, "wb") as f:
+            f.write(data)
+        with open(sigf, "wb") as f:
+            f.write(sig)
+        r = subprocess.run(
+            ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
+             "-inkey", pub, "-in", dat, "-sigfile", sigf],
+            capture_output=True)
+        return r.returncode == 0
+
+
+def check_manifest_fields(m):
+    if not isinstance(m, dict) or m.get("schema") != 1:
+        raise UpdateError("not a version 1 Vaca OS update manifest")
+    version_tuple(m.get("version"))
+    if not isinstance(m.get("title"), str) or not m["title"].strip():
+        raise UpdateError("manifest has no title")
+    notes = m.get("notes", "")
+    if not isinstance(notes, (str, list)):
+        raise UpdateError("manifest notes are not text")
+    pack = m.get("pack")
+    if not isinstance(pack, str) or "/" in pack or not pack.endswith(".tar.zst"):
+        raise UpdateError("manifest pack name is bad")
+    sha = m.get("sha256")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise UpdateError("manifest pack SHA256 is bad")
+    if not isinstance(m.get("size"), int) or m["size"] < 0:
+        raise UpdateError("manifest pack size is bad")
+    files = m.get("files")
+    if not isinstance(files, list) or not files:
+        raise UpdateError("manifest has no files")
+    for f in files:
+        if not isinstance(f, dict):
+            raise UpdateError("manifest file entry is bad")
+        safe_rel(f.get("path"))
+        if not isinstance(f.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", f["sha256"]):
+            raise UpdateError("manifest file SHA256 is bad: %r" % (f.get("path"),))
+        mode = f.get("mode")
+        if not isinstance(mode, str) or not re.fullmatch(r"0?[0-7]{3,4}", mode):
+            raise UpdateError("manifest file mode is bad: %r" % (f.get("path"),))
+
+
+def verify_manifest(m, pubkey_pem=None):
+    check_manifest_fields(m)
+    sig_b64 = m.get("signature")
+    if not isinstance(sig_b64, str) or not sig_b64:
+        raise UpdateError("manifest has no signature")
+    try:
+        sig = base64.b64decode(sig_b64, validate=True)
+    except Exception:
+        raise UpdateError("manifest signature is not base64")
+    if not openssl_verify(canonical(m), sig, pubkey_pem or TRUSTED_PUBKEY):
+        raise UpdateError("manifest signature is not from Mr Woods' key")
+    return m
+
+
+# ---------------------------------------------------------------- state
+
+def load_state():
+    p = os.path.join(state_dir(), "state.json")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict) or not isinstance(st.get("version"), str):
+            raise UpdateError("state file is damaged: " + p)
+        st.setdefault("history", [])
+        return st
+    return {"version": BASELINE_VERSION, "history": [], "baseline": True}
+
+
+def save_state(state):
+    d = state_dir()
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    p = os.path.join(d, "state.json")
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, p)
+
+
+# ---------------------------------------------------------------- network
+
+def http_get(url, timeout=25):
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "vaca-updater",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        raise UpdateError("GitHub answered %s for %s" % (e.code, url))
+    except Exception as e:
+        raise UpdateError("could not reach GitHub: %s" % e)
+
+
+def http_download(url, dest, timeout=300):
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/octet-stream",
+        "User-Agent": "vaca-updater",
+    })
+    h = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                h.update(chunk)
+    except Exception as e:
+        raise UpdateError("download failed: %s" % e)
+    return h.hexdigest()
+
+
+def find_latest_update():
+    """Return the newest signed release, or None when no update is published."""
+    raw = http_get("https://api.github.com/repos/%s/releases?per_page=30" % REPO)
+    try:
+        releases = json.loads(raw)
+    except Exception:
+        raise UpdateError("GitHub's release list is not JSON")
+    best = None
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        assets = {a.get("name"): a for a in rel.get("assets", []) if isinstance(a, dict)}
+        man_asset = assets.get("manifest.json")
+        if not man_asset:
+            continue
+        try:
+            man = json.loads(http_get(man_asset["browser_download_url"]))
+            verify_manifest(man)
+        except Exception:
+            continue
+        pack_asset = assets.get(man.get("pack"))
+        if not pack_asset:
+            continue
+        if best is None or version_gt(man["version"], best["manifest"]["version"]):
+            best = {
+                "release": rel,
+                "manifest": man,
+                "pack_url": pack_asset["browser_download_url"],
+            }
+    return best
+
+
+# ---------------------------------------------------------------- pack
+
+def extract_pack(pack_path, work_dir):
+    tar_path = os.path.join(work_dir, "pack.tar")
+    r = subprocess.run(["zstd", "-q", "-d", "-f", pack_path, "-o", tar_path],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise UpdateError("could not decompress the pack: " + (r.stderr or "").strip())
+    stage = os.path.join(work_dir, "stage")
+    os.makedirs(stage)
+    seen = {}
+    try:
+        with tarfile.open(tar_path, "r:") as tf:
+            for member in tf.getmembers():
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    raise UpdateError("pack holds a link or special file: %s" % member.name)
+                rel = safe_rel(member.name)
+                if rel in seen:
+                    raise UpdateError("pack holds a file twice: %s" % rel)
+                out = os.path.join(stage, rel)
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                src = tf.extractfile(member)
+                with open(out, "wb") as f:
+                    shutil.copyfileobj(src, f)
+                os.chmod(out, 0o600)
+                seen[rel] = out
+    finally:
+        try:
+            os.remove(tar_path)
+        except OSError:
+            pass
+    return stage, seen
+
+
+def notes_text(manifest):
+    notes = manifest.get("notes") or ""
+    if isinstance(notes, list):
+        lines = [str(x).strip() for x in notes if str(x).strip()]
+    else:
+        lines = [x.strip() for x in str(notes).splitlines() if x.strip()]
+    return lines
+
+
+def describe_update(manifest):
+    out = []
+    out.append("  version : %s" % manifest["version"])
+    out.append("  title   : %s" % manifest["title"])
+    n = len(manifest["files"])
+    out.append("  files   : %d, pack %.1f KB" % (n, manifest["size"] / 1024.0))
+    for line in notes_text(manifest):
+        out.append("  - " + line)
+    return out
+
+
+# ---------------------------------------------------------------- apply / undo
+
+def apply_update(manifest, pack_path, yes=False, pubkey_pem=None, log=print):
+    verify_manifest(manifest, pubkey_pem=pubkey_pem)
+    if sha256_file(pack_path) != manifest["sha256"]:
+        raise UpdateError("the pack's SHA256 does not match the manifest")
+    if os.path.getsize(pack_path) != manifest["size"]:
+        raise UpdateError("the pack's size does not match the manifest")
+    need_root()
+    state = load_state()
+    old = state["version"]
+    if not version_gt(manifest["version"], old):
+        log("Already installed: version %s (update is %s)." % (old, manifest["version"]))
+        return False
+
+    log("New Vaca OS update:")
+    for line in describe_update(manifest):
+        log(line)
+    if not yes:
+        try:
+            ans = input("Install this update? [y/N] ")
+        except EOFError:
+            ans = ""
+        if ans.strip().lower() not in ("y", "yes"):
+            log("Cancelled. Nothing was changed.")
+            return False
+
+    state_d = state_dir()
+    os.makedirs(state_d, mode=0o755, exist_ok=True)
+    os.chmod(state_d, 0o755)
+    with tempfile.TemporaryDirectory(prefix="dl-", dir=state_d) as work:
+        _stage, packed = extract_pack(pack_path, work)
+        want = {f["path"]: f for f in manifest["files"]}
+        missing = sorted(p for p in want if p not in packed)
+        if missing:
+            raise UpdateError("pack is missing files listed in the manifest: " + ", ".join(missing[:5]))
+        extra = sorted(p for p in packed if p not in want)
+        if extra:
+            raise UpdateError("pack has files not in the manifest: " + ", ".join(extra[:5]))
+        for rel, f in want.items():
+            if sha256_file(packed[rel]) != f["sha256"]:
+                raise UpdateError("file hash does not match the manifest: " + rel)
+
+        # backup what will be replaced
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backups_root = os.path.join(state_d, "backups")
+        os.makedirs(backups_root, mode=0o700, exist_ok=True)
+        backup_dir = os.path.join(backups_root, "%s-%s" % (stamp, old))
+        n = 1
+        while os.path.exists(backup_dir):
+            n += 1
+            backup_dir = os.path.join(backups_root, "%s-%s-%d" % (stamp, old, n))
+        os.makedirs(backup_dir, mode=0o700)
+        tar_backup = os.path.join(backup_dir, "files.tar.gz")
+        existed = []
+        links = {}
+        with tarfile.open(tar_backup, "w:gz") as tf:
+            for rel in sorted(want):
+                target = root_path(rel)
+                if os.path.islink(target):
+                    links[rel] = os.readlink(target)
+                elif os.path.isfile(target):
+                    info = tf.gettarinfo(target, arcname=rel)
+                    with open(target, "rb") as src:
+                        tf.addfile(info, src)
+                    existed.append(rel)
+                elif os.path.exists(target):
+                    raise UpdateError("cannot replace a directory or special file: /" + rel)
+        undo = {
+            "from_version": old,
+            "to_version": manifest["version"],
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "existed": existed,
+            "new": sorted(p for p in want if p not in existed and p not in links),
+            "symlinks": links,
+            "backup_tar": "files.tar.gz",
+            "reload_systemd": bool(manifest.get("reload_systemd")),
+        }
+        with open(os.path.join(backup_dir, "undo.json"), "w", encoding="utf-8") as f:
+            json.dump(undo, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.chmod(os.path.join(backup_dir, "undo.json"), 0o600)
+        os.chmod(tar_backup, 0o600)
+
+        # write the files into place
+        for rel in sorted(want):
+            f = want[rel]
+            target = root_path(rel)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            uid, gid = default_owner(rel)
+            if os.path.islink(target):
+                os.unlink(target)
+            elif os.path.isfile(target):
+                st = os.stat(target)
+                uid, gid = st.st_uid, st.st_gid
+            tmp_target = target + ".vaca-new"
+            shutil.copyfile(packed[rel], tmp_target)
+            os.chmod(tmp_target, int(f["mode"], 8))
+            if os.geteuid() == 0:
+                try:
+                    os.chown(tmp_target, uid, gid)
+                except OSError:
+                    pass
+            os.replace(tmp_target, target)
+
+        if undo["reload_systemd"] or any(rel.startswith("etc/systemd/system/") for rel in want):
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+
+        state = load_state()
+        state["version"] = manifest["version"]
+        state["baseline"] = False
+        state.setdefault("history", []).append({
+            "version": manifest["version"],
+            "title": manifest.get("title", ""),
+            "at": undo["at"],
+            "backup": backup_dir,
+        })
+        save_state(state)
+        log("Installed Vaca OS update %s. %d files written." % (manifest["version"], len(want)))
+        log("Backup kept at %s" % backup_dir)
+        return True
+
+
+def undo_last(log=print):
+    need_root()
+    state = load_state()
+    hist = state.get("history") or []
+    if not hist:
+        raise UpdateError("nothing to undo: no update has been installed")
+    entry = hist[-1]
+    bdir = entry.get("backup") or ""
+    meta_path = os.path.join(bdir, "undo.json")
+    if not os.path.isfile(meta_path):
+        raise UpdateError("the backup for that update is missing: " + bdir)
+    with open(meta_path, encoding="utf-8") as f:
+        undo = json.load(f)
+    for rel in undo.get("new", []):
+        rel = safe_rel(rel)
+        t = root_path(rel)
+        if os.path.lexists(t) and not os.path.isdir(t):
+            os.unlink(t)
+    for rel, link in (undo.get("symlinks") or {}).items():
+        rel = safe_rel(rel)
+        t = root_path(rel)
+        os.makedirs(os.path.dirname(t), exist_ok=True)
+        if os.path.lexists(t):
+            os.unlink(t)
+        os.symlink(link, t)
+    btar = os.path.join(bdir, undo.get("backup_tar", "files.tar.gz"))
+    if os.path.isfile(btar):
+        with tarfile.open(btar, "r:gz") as tf:
+            for m in tf.getmembers():
+                if not m.isfile():
+                    continue
+                rel = safe_rel(m.name)
+                target = root_path(rel)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                src = tf.extractfile(m)
+                tmp_t = target + ".vaca-old"
+                with open(tmp_t, "wb") as f:
+                    shutil.copyfileobj(src, f)
+                os.chmod(tmp_t, m.mode & 0o7777)
+                if os.geteuid() == 0:
+                    try:
+                        os.chown(tmp_t, m.uid, m.gid)
+                    except OSError:
+                        pass
+                os.replace(tmp_t, target)
+    if undo.get("reload_systemd"):
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    hist.pop()
+    state["version"] = undo.get("from_version", BASELINE_VERSION)
+    state["history"] = hist
+    state["baseline"] = not hist
+    save_state(state)
+    shutil.rmtree(bdir, ignore_errors=True)
+    log("Undone update %s. Installed version is now %s." % (undo.get("to_version"), state["version"]))
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(_args):
+    st = load_state()
+    print("installed : %s%s" % (st["version"], " (baseline)" if st.get("baseline") else ""))
+    hist = st.get("history") or []
+    if hist:
+        print("last      : %s  %s  %s" % (hist[-1].get("version", "?"), hist[-1].get("at", ""), hist[-1].get("title", "")))
+    else:
+        print("last      : no update installed yet (run with sudo to install)")
+    bdir = os.path.join(state_dir(), "backups")
+    if os.path.isdir(bdir):
+        try:
+            n = len([x for x in os.listdir(bdir) if os.path.isdir(os.path.join(bdir, x))])
+        except OSError:
+            n = None
+        if n:
+            print("backups   : %d (sudo vaca-updater undo puts the last one back)" % n)
+    print("source    : https://github.com/%s/releases" % REPO)
+
+
+def cmd_check(_args):
+    st = load_state()
+    print("installed : %s%s" % (st["version"], " (baseline)" if st.get("baseline") else ""))
+    latest = find_latest_update()
+    if latest is None:
+        print("no signed update is on GitHub yet.")
+        return 0
+    m = latest["manifest"]
+    if version_gt(m["version"], st["version"]):
+        print("update available:")
+        for line in describe_update(m):
+            print(line)
+        print("install with: sudo vaca-updater install")
+    else:
+        print("up to date (newest release is %s — %s)" % (m["version"], m["title"]))
+    return 0
+
+
+def cmd_install(args):
+    need_root()
+    latest = find_latest_update()
+    if latest is None:
+        print("No signed update is on GitHub yet. Nothing to do.")
+        return 0
+    m = latest["manifest"]
+    st = load_state()
+    if not version_gt(m["version"], st["version"]):
+        print("Already installed: version %s (newest release is %s)." % (st["version"], m["version"]))
+        return 0
+    state_d = state_dir()
+    os.makedirs(state_d, mode=0o755, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="get-", dir=state_d) as work:
+        pack_path = os.path.join(work, m["pack"])
+        print("Downloading %s (%.1f KB)..." % (m["pack"], m["size"] / 1024.0))
+        got = http_download(latest["pack_url"], pack_path)
+        if got != m["sha256"]:
+            raise UpdateError("the downloaded pack's SHA256 does not match the manifest")
+        apply_update(m, pack_path, yes=args.yes)
+    return 0
+
+
+def cmd_undo(_args):
+    undo_last()
+    return 0
+
+
+def cmd_history(_args):
+    st = load_state()
+    hist = st.get("history") or []
+    if not hist:
+        print("No updates installed yet.")
+        return 0
+    for h in hist:
+        print("%s  %-14s  %s" % (h.get("at", ""), h.get("version", "?"), h.get("title", "")))
+    return 0
+
+
+def cmd_verify(args):
+    with open(args.file, encoding="utf-8") as f:
+        m = json.load(f)
+    verify_manifest(m)
+    print("signature OK — version %s: %s" % (m["version"], m["title"]))
+    for line in describe_update(m):
+        print(line)
+    return 0
+
+
+# ---------------------------------------------------------------- selftest
+
+def selftest():
+    checks = 0
+
+    def ok(cond, label):
+        nonlocal checks
+        if not cond:
+            raise UpdateError("selftest FAIL: " + label)
+        checks += 1
+
+    def raises(fn, label):
+        nonlocal checks
+        try:
+            fn()
+        except UpdateError:
+            checks += 1
+            return
+        raise UpdateError("selftest FAIL (no error): " + label)
+
+    # path checks
+    for bad in ("../etc/x", "/usr/local/bin/x", "var/lib/x", "usr/../etc/x", "bin/x", "usr//x", "etc/x/../../y"):
+        raises(lambda b=bad: safe_rel(b), "reject path " + bad)
+    ok(safe_rel("usr/local/bin/vaca-updater") == "usr/local/bin/vaca-updater", "allow usr path")
+    ok(version_gt("2026.12.27.1", "2026.12.25"), "newer version compares higher")
+    ok(not version_gt("2026.12.25", "2026.12.25"), "same version is not newer")
+    raises(lambda: version_tuple("2026-12-27"), "reject bad version")
+
+    with tempfile.TemporaryDirectory(prefix="vaca-updater-selftest-") as td:
+        old_root = os.environ.get("VACA_UPDATER_ROOT")
+        old_state = os.environ.get("VACA_UPDATER_STATE")
+        try:
+            os.environ["VACA_UPDATER_ROOT"] = os.path.join(td, "root")
+            os.environ["VACA_UPDATER_STATE"] = os.path.join(td, "root", "var", "lib", "vaca-updater")
+            root = root_dir()
+
+            # a test signing key (not Mr Woods' key)
+            key = os.path.join(td, "key.pem")
+            pub = os.path.join(td, "pub.pem")
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", key], check=True, capture_output=True)
+            pub_pem = subprocess.run(["openssl", "pkey", "-in", key, "-pubout"], check=True, capture_output=True, text=True).stdout
+            with open(pub, "w", encoding="utf-8") as f:
+                f.write(pub_pem)
+
+            # source tree: one file that exists on the box, one that is new
+            src = os.path.join(td, "src")
+            for rel, body, mode in (
+                ("usr/local/bin/vaca-selftest-tool", b"new tool\n", 0o755),
+                ("home/vaca/.config/vaca/selftest-new.txt", b"new file\n", 0o644),
+            ):
+                p = os.path.join(src, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as f:
+                    f.write(body)
+                os.chmod(p, mode)
+            old_file = os.path.join(root, "usr/local/bin/vaca-selftest-tool")
+            os.makedirs(os.path.dirname(old_file), exist_ok=True)
+            with open(old_file, "wb") as f:
+                f.write(b"old tool\n")
+            os.chmod(old_file, 0o755)
+
+            # pack
+            tar_path = os.path.join(td, "pack.tar")
+            files_meta = []
+            with tarfile.open(tar_path, "w") as tf:
+                for dirpath, _dirs, names in os.walk(src):
+                    for name in sorted(names):
+                        full = os.path.join(dirpath, name)
+                        rel = os.path.relpath(full, src)
+                        tf.add(full, arcname=rel, recursive=False)
+                        files_meta.append({
+                            "path": rel,
+                            "sha256": sha256_file(full),
+                            "mode": "%04o" % stat.S_IMODE(os.stat(full).st_mode),
+                        })
+            files_meta.sort(key=lambda x: x["path"])
+            pack_path = os.path.join(td, "vaca-update-2026.12.27.1.tar.zst")
+            subprocess.run(["zstd", "-q", "-f", tar_path, "-o", pack_path], check=True, capture_output=True)
+
+            manifest = {
+                "schema": 1,
+                "version": "2026.12.27.1",
+                "title": "Selftest update",
+                "notes": "Tests install and undo.",
+                "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "pack": os.path.basename(pack_path),
+                "sha256": sha256_file(pack_path),
+                "size": os.path.getsize(pack_path),
+                "files": files_meta,
+                "reload_systemd": False,
+            }
+            dat = os.path.join(td, "manifest.bin")
+            with open(dat, "wb") as f:
+                f.write(canonical(manifest))
+            sig_raw = subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", dat],
+                                     check=True, capture_output=True).stdout
+            manifest["signature"] = base64.b64encode(sig_raw).decode("ascii")
+
+            verify_manifest(manifest, pubkey_pem=pub_pem)
+            raises(lambda: verify_manifest(manifest), "Mr Woods' key is needed for the real manifest")
+            tampered = dict(manifest, title="Changed by someone else")
+            raises(lambda: verify_manifest(tampered, pubkey_pem=pub_pem), "reject tampered manifest")
+
+            quiet = lambda *a, **k: None
+            ok(apply_update(manifest, pack_path, yes=True, pubkey_pem=pub_pem, log=quiet), "install says it did work")
+            with open(old_file, "rb") as f:
+                ok(f.read() == b"new tool\n", "file was replaced")
+            ok(stat.S_IMODE(os.stat(old_file).st_mode) == 0o755, "mode was set")
+            new_file = os.path.join(root, "home/vaca/.config/vaca/selftest-new.txt")
+            ok(os.path.isfile(new_file), "new file was added")
+            ok(load_state()["version"] == "2026.12.27.1", "state has the new version")
+            ok(not apply_update(manifest, pack_path, yes=True, pubkey_pem=pub_pem, log=quiet), "same update is not applied twice")
+
+            # tampered pack bytes are refused
+            bad_pack = os.path.join(td, "bad.tar.zst")
+            with open(pack_path, "rb") as f:
+                data = bytearray(f.read())
+            data[len(data) // 2] ^= 0xFF
+            with open(bad_pack, "wb") as f:
+                f.write(data)
+            raises(lambda: apply_update(dict(manifest, version="2026.12.28.1"), bad_pack, yes=True, pubkey_pem=pub_pem, log=quiet),
+                   "reject a pack with the wrong SHA256")
+
+            undo_last(log=quiet)
+            with open(old_file, "rb") as f:
+                ok(f.read() == b"old tool\n", "undo put the old file back")
+            ok(not os.path.exists(new_file), "undo removed the new file")
+            ok(load_state()["version"] == BASELINE_VERSION, "state went back to baseline")
+            raises(lambda: undo_last(log=quiet), "nothing left to undo")
+        finally:
+            if old_root is None:
+                os.environ.pop("VACA_UPDATER_ROOT", None)
+            else:
+                os.environ["VACA_UPDATER_ROOT"] = old_root
+            if old_state is None:
+                os.environ.pop("VACA_UPDATER_STATE", None)
+            else:
+                os.environ["VACA_UPDATER_STATE"] = old_state
+
+    print("selftest ok (%d checks)" % checks)
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="vaca-updater",
+        description="Signed system updater for Vaca OS (GitHub releases, check, install, undo).")
+    sub = ap.add_subparsers(dest="cmd")
+
+    sub.add_parser("status", help="show the installed version")
+    sub.add_parser("check", help="look for a newer update on GitHub")
+    pi = sub.add_parser("install", help="download, verify and install the newest update")
+    pi.add_argument("--yes", action="store_true", help="do not ask")
+    sub.add_parser("undo", help="put back the files changed by the last update")
+    sub.add_parser("history", help="list installed updates")
+    pv = sub.add_parser("verify", help="check a manifest's signature")
+    pv.add_argument("file")
+    sub.add_parser("selftest", help="run checks in a temp dir")
+
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        ap.print_help()
+        return 0
+    try:
+        if args.cmd == "status":
+            return cmd_status(args)
+        if args.cmd == "check":
+            return cmd_check(args)
+        if args.cmd == "install":
+            return cmd_install(args)
+        if args.cmd == "undo":
+            return cmd_undo(args)
+        if args.cmd == "history":
+            return cmd_history(args)
+        if args.cmd == "verify":
+            return cmd_verify(args)
+        if args.cmd == "selftest":
+            return selftest()
+    except UpdateError as e:
+        sys.stderr.write("vaca-updater: %s\n" % e)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""make-vaca-update — build, sign and publish a Vaca OS update.
+
+  make-vaca-update pubkey [--key PATH]          print the public key
+  make-vaca-update keygen [--key PATH]          make a new signing key (once)
+  make-vaca-update build --version V --title T [--note TEXT ...]
+                         --add SRC[:TARGET] ... [--out DIR] [--key PATH]
+  make-vaca-update publish OUT_DIR [--draft]   upload with gh to GitHub Releases
+
+`build` writes OUT_DIR/manifest.json and OUT_DIR/vaca-update-<version>.tar.zst.
+The manifest is signed with Mr Woods' private key (default
+~/.config/vaca-updater/signing-key.pem). The boxes carry the matching public
+key inside `vaca-updater`.
+
+`--add` takes a file or a folder and the path it should have on the box:
+  --add ./vaca-updater:/usr/local/bin/vaca-updater
+With no :TARGET, the file's own absolute path is used.
+
+`publish` uses the GitHub CLI (`gh`) and creates release tag
+`vaca-update-<version>` in Demorolled/vaca-os with the two files attached.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+REPO = "Demorolled/vaca-os"
+TAG_PREFIX = "vaca-update-"
+DEFAULT_KEY = os.path.expanduser("~/.config/vaca-updater/signing-key.pem")
+ALLOWED_TOP = ("usr/", "etc/", "opt/", "home/")
+
+
+class MakeError(Exception):
+    pass
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_rel(path):
+    if path.startswith("./"):
+        path = path[2:]
+    if not path or path.startswith("/") or "\\" in path or "\x00" in path:
+        raise MakeError("bad target path: %r" % (path,))
+    parts = path.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise MakeError("bad target path: %r" % (path,))
+    if (parts[0] + "/") not in ALLOWED_TOP:
+        raise MakeError("target is outside the allowed places: %s" % path)
+    return path
+
+
+def canonical(manifest):
+    body = {k: v for k, v in manifest.items() if k != "signature"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def openssl_sign(data, key_path):
+    with tempfile.TemporaryDirectory(prefix="make-vaca-update-") as td:
+        dat = os.path.join(td, "data.bin")
+        sig = os.path.join(td, "sig.bin")
+        with open(dat, "wb") as f:
+            f.write(data)
+        r = subprocess.run(
+            ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_path, "-in", dat, "-out", sig],
+            capture_output=True, text=True)
+        if r.returncode != 0:
+            raise MakeError("openssl could not sign: " + (r.stderr or "").strip())
+        with open(sig, "rb") as f:
+            return f.read()
+
+
+def cmd_pubkey(args):
+    key = args.key or DEFAULT_KEY
+    if not os.path.isfile(key):
+        raise MakeError("no signing key at %s (run: make-vaca-update keygen)" % key)
+    r = subprocess.run(["openssl", "pkey", "-in", key, "-pubout"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise MakeError("could not read the key: " + (r.stderr or "").strip())
+    sys.stdout.write(r.stdout)
+    return 0
+
+
+def cmd_keygen(args):
+    key = args.key or DEFAULT_KEY
+    if os.path.exists(key):
+        raise MakeError("a key already exists at %s — not replacing it" % key)
+    os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
+    r = subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", key],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise MakeError("could not make the key: " + (r.stderr or "").strip())
+    os.chmod(key, 0o600)
+    print("Made signing key: %s" % key)
+    print("Public key:")
+    return cmd_pubkey(args)
+
+
+def collect_add(spec, files):
+    if ":" in spec:
+        src, _, tgt = spec.partition(":")
+        tgt = tgt.lstrip("/") if tgt else None
+    else:
+        src, tgt = spec, None
+    src_abs = os.path.abspath(os.path.expanduser(src))
+    if not os.path.exists(src_abs):
+        raise MakeError("no such file or folder: %s" % src_abs)
+    if os.path.isdir(src_abs):
+        base = safe_rel(tgt) if tgt else safe_rel(src_abs.lstrip("/"))
+        for dirpath, dirs, names in os.walk(src_abs):
+            dirs.sort()
+            for name in sorted(names):
+                full = os.path.join(dirpath, name)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    raise MakeError("only plain files can go in a pack: %s" % full)
+                rel = os.path.join(base, os.path.relpath(full, src_abs))
+                rel = safe_rel(rel.replace(os.sep, "/"))
+                files[rel] = full
+    else:
+        if os.path.islink(src_abs) or not os.path.isfile(src_abs):
+            raise MakeError("only plain files can go in a pack: %s" % src_abs)
+        rel = safe_rel(tgt if tgt else src_abs.lstrip("/"))
+        files[rel] = src_abs
+
+
+def cmd_build(args):
+    key = args.key or DEFAULT_KEY
+    if not os.path.isfile(key):
+        raise MakeError("no signing key at %s (run: make-vaca-update keygen)" % key)
+    if not args.add:
+        raise MakeError("add at least one file with --add")
+    notes = [str(x).strip() for x in (args.note or []) if str(x).strip()]
+    if args.notes_file:
+        with open(args.notes_file, encoding="utf-8") as f:
+            notes.extend(x.rstrip() for x in f.read().splitlines() if x.strip())
+    notes_text = "\n".join(notes)
+
+    files = {}
+    for spec in args.add:
+        collect_add(spec, files)
+    if not files:
+        raise MakeError("nothing to pack")
+
+    out_dir = args.out or os.path.join("dist", str(args.version))
+    os.makedirs(out_dir, exist_ok=True)
+    pack_name = "%s%s.tar.zst" % (TAG_PREFIX, args.version)
+    pack_path = os.path.join(out_dir, pack_name)
+
+    meta = []
+    with tempfile.TemporaryDirectory(prefix="make-vaca-update-") as td:
+        tar_path = os.path.join(td, "pack.tar")
+        with tarfile.open(tar_path, "w") as tf:
+            for rel in sorted(files):
+                src = files[rel]
+                info = tf.gettarinfo(src, arcname=rel)
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = 0
+                with open(src, "rb") as f:
+                    tf.addfile(info, f)
+                meta.append({
+                    "path": rel,
+                    "sha256": sha256_file(src),
+                    "mode": "%04o" % stat.S_IMODE(os.stat(src).st_mode),
+                })
+        r = subprocess.run(["zstd", "-q", "-10", "-f", tar_path, "-o", pack_path],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise MakeError("zstd failed: " + (r.stderr or "").strip())
+    os.chmod(pack_path, 0o644)
+
+    manifest = {
+        "schema": 1,
+        "version": str(args.version),
+        "title": args.title,
+        "notes": notes_text,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "pack": pack_name,
+        "sha256": sha256_file(pack_path),
+        "size": os.path.getsize(pack_path),
+        "files": meta,
+        "reload_systemd": bool(args.reload_systemd or any(m["path"].startswith("etc/systemd/system/") for m in meta)),
+    }
+    sig = openssl_sign(canonical(manifest), key)
+    manifest["signature"] = base64.b64encode(sig).decode("ascii")
+
+    man_path = os.path.join(out_dir, "manifest.json")
+    with open(man_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.chmod(man_path, 0o644)
+
+    print("Built update %s — %s" % (manifest["version"], manifest["title"]))
+    print("  manifest : %s" % man_path)
+    print("  pack     : %s (%.1f KB)" % (pack_path, manifest["size"] / 1024.0))
+    for m in meta:
+        print("  file     : /%s  %s  mode %s" % (m["path"], m["sha256"][:12], m["mode"]))
+    print("  signed   : yes")
+    print("Publish with: make-vaca-update publish %s" % out_dir)
+    return 0
+
+
+def cmd_publish(args):
+    out_dir = args.out_dir
+    man_path = os.path.join(out_dir, "manifest.json")
+    if not os.path.isfile(man_path):
+        raise MakeError("no manifest.json in %s" % out_dir)
+    with open(man_path, encoding="utf-8") as f:
+        m = json.load(f)
+    version = m.get("version")
+    pack_name = m.get("pack")
+    pack_path = os.path.join(out_dir, pack_name or "")
+    if not version or not pack_name or not os.path.isfile(pack_path):
+        raise MakeError("the manifest or the pack is missing in %s" % out_dir)
+    if sha256_file(pack_path) != m.get("sha256"):
+        raise MakeError("the pack does not match the manifest SHA256")
+    tag = "%s%s" % (TAG_PREFIX, version)
+    notes = m.get("notes") or ""
+    if isinstance(notes, list):
+        notes = "\n".join(str(x) for x in notes)
+    release_notes = notes or m.get("title", "")
+    cmd = ["gh", "release", "create", tag, man_path, pack_path,
+           "--repo", REPO,
+           "--title", "%s %s" % (version, m.get("title", "")),
+           "--notes", release_notes]
+    if args.draft:
+        cmd.append("--draft")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise MakeError("gh failed: " + (r.stderr or r.stdout or "").strip())
+    print("Published release %s on %s" % (tag, REPO))
+    if r.stdout.strip():
+        print(r.stdout.strip())
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="make-vaca-update", description="Build, sign and publish a Vaca OS update.")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("pubkey", help="print the signing public key")
+    p.add_argument("--key")
+    p = sub.add_parser("keygen", help="make a new signing key")
+    p.add_argument("--key")
+    p = sub.add_parser("build", help="build and sign an update pack")
+    p.add_argument("--version", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--note", action="append", default=[], help="one line of notes (repeatable)")
+    p.add_argument("--notes-file", help="read more notes lines from a file")
+    p.add_argument("--add", action="append", default=[], help="SRC[:TARGET] file or folder to pack")
+    p.add_argument("--out", help="output folder (default: dist/<version>)")
+    p.add_argument("--key")
+    p.add_argument("--reload-systemd", action="store_true")
+    p = sub.add_parser("publish", help="upload to GitHub Releases with gh")
+    p.add_argument("out_dir")
+    p.add_argument("--draft", action="store_true")
+
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        ap.print_help()
+        return 2
+    try:
+        return {"pubkey": cmd_pubkey, "keygen": cmd_keygen, "build": cmd_build, "publish": cmd_publish}[args.cmd](args)
+    except MakeError as e:
+        sys.stderr.write("make-vaca-update: %s\n" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

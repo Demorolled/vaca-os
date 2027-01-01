@@ -30,6 +30,28 @@ and adds the other systems to the GRUB boot menu.
 v0.4 (2026-12-25): OS archives 2026-12-25, next9 adapter and the
 Qwen2.5-0.5B draft model for speculative decoding.
 
+v0.5 (2026-12-30): Docker Engine and the Whaler Docker control app (flatpak)
+install at first boot. The first boot script adds the dockerd group and
+service, flatpak and the Flathub remote, and keeps failed items for the next
+boot.
+
+v0.6 (2026-12-30): the Boot page asks Vaca OS Desktop or Vaca OS Server, and
+the app defaults follow the choice. The swap size default comes from this
+machine's RAM: the RAM size, from 2 GiB to 8 GiB.
+
+v0.7 (2026-12-30): a Backup section on the Applications page, merged with
+Vaca Repair. The install sets up an internal backup copy of the OS in
+/var/lib/vaca/repair-total (Vaca Repair config + watcher at login) and the
+first boot makes the first total backup, so Vaca Repair can fix the OS.
+
+v0.9 (2026-12-30): the Summary page has an Updates check (on by default).
+At first boot the system checks for and installs updates to Vaca OS, the
+Vaca apps, and the preinstalled apps (apt, snap, flatpak, signed Vaca
+updates). A failed check runs again at the next boot.
+
+v0.10 (2026-12-31): OS archives 2026-12-31 (App Function Bible, list and
+file tools, Vaca Chat fixes) and the next11 LoRA adapter.
+
 The root filesystem, the home template, the Windows apps and the LLM come
 from Hugging Face. The URL and the SHA256 of each file are checked.
 
@@ -45,7 +67,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.4"
+VERSION = "0.10"
 PLAN_PATH = os.path.join(os.path.expanduser("~"), ".config", "vaca",
                          "install-plan.json")
 MIN_ESP_MIB = 538            # subiquity uses 538 MiB as the ESP minimum
@@ -60,10 +82,10 @@ DEFAULT_PASSWORD = "gemini101"
 HF_OS_BASE = "https://huggingface.co/datasets/StevenWoods/vaca-os/resolve/main/"
 HF_LLM_BASE = "https://huggingface.co/StevenWoods/vaca-llm/resolve/main/"
 OS_FILES = {
-    "rootfs": ("vaca-os-rootfs-20261225.tar.zst",
-               "f78000ed8a3ba40d43f6e842e11d4064059f43b450e177bf8c4e933c6b8e17ff"),
-    "home":   ("vaca-os-home-20261225.tar.zst",
-               "f8c195af6e29c9e8fde7124455c442ecb605c5ede7675d3d84a3fee0250bf27d"),
+    "rootfs": ("vaca-os-rootfs-20261231.tar.zst",
+               "666189efdfb2c41ae23b881dd4906a8cc5c8e5a6028c1666157dd4a70b0b11ff"),
+    "home":   ("vaca-os-home-20261231.tar.zst",
+               "ed86c9eb16a66b661488aada904345f92a8cd05a2fe3916126c7f84ac5efc7c7"),
     "winapp": ("vaca-os-winapp-20261221.tar.zst",
                "815d4527c40dbcfba5bea5cfa4f564a6ad3f5dfadce7092fab318c34d66017f2"),
 }
@@ -71,8 +93,8 @@ LLM_FILES = [
     # file                                      where under models/  sha256
     ("qwen7b-vaca-tone5-q4_k_m.gguf", "",
      "60e05f2100071479f596b964f89f510f057ce397ea22f2833a0cfe029bfc2463"),
-    ("next9-lora.gguf", "adapters",
-     "e2e04a3dc0d97978089e0064f8454f3890f7505adea157df541b885b34cac9b9"),
+    ("next11-lora.gguf", "adapters",
+     "55380e67f1d6e215b8906bba4b88b1b253d6ec6e7167d9c4d65e69a34aee8735"),
     ("qwen2.5-0.5b-instruct-q4_k_m.gguf", "draft",
      "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"),
     ("SmolVLM2-256M-Video-Instruct-Q8_0.gguf", "vision",
@@ -89,6 +111,32 @@ APT_APPS = {
     "code": ["code"],
 }
 SNAP_APPS = {"firefox": "firefox"}            # installed at first boot
+FIRSTBOOT_APPS = {                            # network install at first boot
+    "docker": ["docker"],
+    "whaler": ["flatpak com.github.sdv43.whaler"],
+}
+
+# Internal OS backup, merged with Vaca Repair (the watcher app in the rootfs).
+REPAIR_DIR = "/var/lib/vaca/repair-total"
+REPAIR_CFG = {
+    "enabled": True,
+    "auto_repair": True,
+    "total_compress": "zstd",
+    "total_dir": REPAIR_DIR,
+}
+REPAIR_UNIT = """[Unit]
+Description=Vaca Repair watcher - backs up files and repairs damage
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/vaca-repair watch
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=default.target
+"""
 WINE_APPS = ("notepadpp", "sevenzip")         # from the winapp archive
 SERVER_ONLY_APPS = ("comfyui", "open-webui")  # server setup, not this client
 VACA_APP_CHECKS = {
@@ -108,7 +156,7 @@ APPS = [
     ("vaca-chat",         "Vaca Chat",                 "vaca", "BM", True),
     ("vaca-dictate",      "Vaca Dictation",            "vaca", "BM", True),
     ("vaca-passwords",    "Vaca Passwords",            "vaca", "BM", True),
-    ("vaca-repair",       "Vaca Repair",               "vaca", "BM", True),
+    ("vaca-repair",       "Vaca Repair + OS backup",   "vaca", "BM", True),
     ("vaca-app-builder",  "Vaca App Builder",          "vaca", "BM", True),
     ("vaca-mini-apps",    "Vaca mini apps (32 tools)", "vaca", "BM", True),
     ("firefox",           "Firefox",                   "snap", "BM", True),
@@ -117,6 +165,8 @@ APPS = [
     ("vlc",               "VLC media player",          "apt",  "BM", False),
     ("obs-studio",        "OBS Studio",                "apt",  "BM", False),
     ("code",              "Visual Studio Code",        "apt",  "BM", False),
+    ("docker",            "Docker Engine",             "apt",  "BM", True),
+    ("whaler",            "Whaler (Docker control app)", "flatpak", "BM", True),
     ("notepadpp",         "Notepad++ (Windows app)",   "wine", "BM", False),
     ("sevenzip",          "7-Zip (Windows app)",       "wine", "BM", False),
     ("comfyui",           "ComfyUI (GPU image maker)", "vaca", "SRV", False),
@@ -130,6 +180,55 @@ LLM_MODES = {
     "server": "Run the Vaca LLM on the Vaca server. Frees this machine's GPU "
               "and memory. Answer time depends on the network.",
 }
+
+ROLE_NAMES = {
+    "desktop": "Vaca OS Desktop",
+    "server": "Vaca OS Server",
+}
+ROLE_NOTES = {
+    "desktop": "A computer for one person: desktop, browser, local apps. "
+               "The default apps are the desktop ones.",
+    "server": "Runs the Vaca LLM and the server apps for other Vaca OS "
+              "machines. The default apps are the server ones.",
+}
+
+# Where the chosen apps run: installed on this computer, or installed on the
+# Vaca server and streamed to this computer over the network (network boot:
+# the app loads from the server when it starts).
+APP_PLACES = {
+    "local": "On this computer (installed on the desktop)",
+    "stream": "On the server, streamed to this computer",
+}
+APP_PLACE_NOTES = {
+    "local": "The chosen apps are installed on this computer.",
+    "stream": "The chosen apps are installed on the Vaca server. When you "
+              "start one, it loads from the server over the network and "
+              "shows on this computer. Nothing extra is installed here. "
+              "The Vaca apps built into the OS stay on this computer.",
+}
+
+MIN_SWAP_MIB = 2048
+MAX_DEFAULT_SWAP_MIB = 8192
+
+
+def total_ram_bytes():
+    """Total RAM of this machine, from /proc/meminfo."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def default_swap_mib(ram_bytes):
+    """Swap size to suggest for this RAM: the RAM size, 2 GiB to 8 GiB."""
+    ram_mib = int(ram_bytes // (1024 * 1024))
+    if ram_mib <= 0:
+        return 0
+    return max(MIN_SWAP_MIB, min(ram_mib, MAX_DEFAULT_SWAP_MIB))
 
 
 # ---------------------------------------------------------------- disk scan
@@ -314,9 +413,9 @@ def boot_plan(disk, uefi, *, esp_mib=DEFAULT_ESP_MIB,
     if not dual_boot and rest < gib_to_bytes(MIN_ROOT_GIB):
         errors.append("not enough space for root: %d GiB free, %d GiB needed"
                       % (rest // gib_to_bytes(1), MIN_ROOT_GIB))
-    if dual_boot and 0 < rest < gib_to_bytes(MIN_ROOT_GIB):
+    if dual_boot and rest < gib_to_bytes(MIN_ROOT_GIB):
         errors.append("not enough free space for root: %d GiB free, "
-                      "%d GiB needed" % (rest // gib_to_bytes(1),
+                      "%d GiB needed" % (max(rest, 0) // gib_to_bytes(1),
                                          MIN_ROOT_GIB))
     add("root", max(rest, 0), "ext4", "/", label, "linux")
     if table == "msdos" and not dual_boot:
@@ -470,14 +569,30 @@ def full_commands(plan):
 
 # ------------------------------------------------------------- app choices
 
-def app_choices(selected=None):
+def app_place_of(aid, role="desktop", app_place="local"):
+    """Where one app runs: 'computer' (this machine) or 'server'."""
+    if role == "server":
+        return "computer"
+    if app_place == "stream" and aid not in VACA_APP_CHECKS:
+        return "server"                 # built-in Vaca apps stay local
+    where = (APP_BY_ID.get(aid) or ("", "", "", "", False))[3]
+    return "server" if where == "SRV" else "computer"
+
+
+def app_choices(selected=None, role="desktop", app_place="local"):
     """Return the catalogue as a list of dicts, with selected flags."""
-    want = set(selected) if selected is not None else {
-        a[0] for a in APPS if a[4]}
+    if selected is not None:
+        want = set(selected)
+    elif role == "server":
+        want = {a[0] for a in APPS
+                if a[3] == "SRV" or a[0] == "vaca-settings"}
+    else:
+        want = {a[0] for a in APPS if a[4] and a[3] == "BM"}
     out = []
     for aid, name, source, where, default in APPS:
         out.append({"id": aid, "name": name, "source": source,
                     "where": where, "default": default,
+                    "place": app_place_of(aid, role, app_place),
                     "selected": aid in want})
     return out
 
@@ -485,11 +600,16 @@ def app_choices(selected=None):
 # --------------------------------------------------------- the plan/config
 
 def build_plan(disk=None, uefi=None, *, esp_mib=DEFAULT_ESP_MIB,
-               separate_boot=False, boot_mib=DEFAULT_BOOT_MIB,
-               swap_mib=0, root_label=ROOT_LABEL, gpt_table=False, apps=None,
-               llm_mode="baremetal", llm_server="", dual_boot=False):
+               separate_boot=False, boot_mib=DEFAULT_BOOT_MIB, swap_mib=None,
+               root_label=ROOT_LABEL, gpt_table=False, apps=None,
+               role="desktop", ram_bytes=None, llm_mode="baremetal",
+               llm_server="", dual_boot=False, app_place="local",
+               app_server="", updates=True):
     if uefi is None:
         uefi = is_uefi()
+    if swap_mib is None:
+        swap_mib = default_swap_mib(total_ram_bytes() if ram_bytes is None
+                                    else ram_bytes)
     plan = boot_plan(disk, uefi, esp_mib=esp_mib,
                      separate_boot=separate_boot, boot_mib=boot_mib,
                      swap_mib=swap_mib, root_label=root_label,
@@ -497,7 +617,26 @@ def build_plan(disk=None, uefi=None, *, esp_mib=DEFAULT_ESP_MIB,
     if disk and not dual_boot:
         device_paths(disk.get("path") or "", plan)
     plan["commands"] = full_commands(plan)
-    plan["apps"] = app_choices(apps)
+    if role not in ROLE_NAMES:
+        plan.setdefault("errors", []).append("unknown role: %s" % role)
+        role = "desktop"
+    plan["role"] = role
+    if app_place not in APP_PLACES:
+        plan.setdefault("errors", []).append("unknown app place: %s"
+                                             % app_place)
+        app_place = "local"
+    if app_place == "stream":
+        if role == "server":
+            plan.setdefault("errors", []).append(
+                "streamed apps need a desktop install: this machine is the "
+                "server")
+        if not (app_server or "").strip():
+            plan.setdefault("errors", []).append(
+                "streamed apps need a server address")
+    plan["app_place"] = app_place
+    plan["app_server"] = (app_server or "").strip()
+    plan["updates"] = bool(updates)
+    plan["apps"] = app_choices(apps, role, app_place)
     if llm_mode not in LLM_MODES:
         plan.setdefault("errors", []).append("unknown LLM mode: %s"
                                              % llm_mode)
@@ -658,24 +797,89 @@ def other_os_grub_entries(parts, uefi, esp_dir="", esp_device="",
 
 FIRSTBOOT_SCRIPT = """#!/bin/bash
 # vaca-firstboot: install the apps that need snap or the network, once.
+# Each line: snap NAME | apt NAME | docker | flatpak APP-ID
 set -u
 LIST=/etc/vaca/firstboot-apps
 [ -f "$LIST" ] || exit 0
+LEFT=""
+FAIL=0
+say() { echo "vaca-firstboot: $*" >&2; }
 while read -r kind name; do
   [ -n "$kind" ] || continue
+  rc=0
   case "$kind" in
     snap)
       snap wait system seed.loaded || true
-      snap install "$name"
+      snap install "$name" || rc=1
       ;;
     apt)
-      DEBIAN_FRONTEND=noninteractive apt-get update -qq
-      DEBIAN_FRONTEND=noninteractive apt-get install -y "$name"
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq || rc=1
+      [ "$rc" = 0 ] && DEBIAN_FRONTEND=noninteractive apt-get install -y "$name" || rc=1
+      ;;
+    docker)
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq || rc=1
+      [ "$rc" = 0 ] && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2 || rc=1
+      if [ "$rc" = 0 ]; then
+        id -u vaca >/dev/null 2>&1 && usermod -aG docker vaca
+        systemctl enable --now docker.service || rc=1
+      fi
+      ;;
+    repair-backup)
+      runuser -u vaca -- env HOME=/home/vaca vaca-repair total --detach \\
+        --to /var/lib/vaca/repair-total --compress zstd || rc=1
+      ;;
+    updates)
+      # 1. the OS and the preinstalled apt apps (LibreOffice, GIMP, VLC, OBS,
+      #    VS Code)
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq || rc=1
+      [ "$rc" = 0 ] && DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y -qq || rc=1
+      # 2. the preinstalled snap apps (Firefox)
+      if command -v snap >/dev/null 2>&1; then
+        snap wait system seed.loaded || true
+        snap refresh || rc=1
+      fi
+      # 3. the preinstalled flatpak apps (Whaler), for user vaca
+      if command -v flatpak >/dev/null 2>&1; then
+        runuser -u vaca -- env HOME=/home/vaca flatpak update --user -y \\
+          --noninteractive || rc=1
+      fi
+      # 4. Vaca OS and the Vaca apps: signed Vaca OS updates from GitHub
+      if command -v vaca-updater >/dev/null 2>&1; then
+        vaca-updater install --yes || rc=1
+      fi
+      ;;
+    flatpak)
+      if ! command -v flatpak >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq || rc=1
+        [ "$rc" = 0 ] && DEBIAN_FRONTEND=noninteractive apt-get install -y flatpak || rc=1
+      fi
+      if [ "$rc" = 0 ]; then
+        runuser -u vaca -- env HOME=/home/vaca flatpak remote-add --user \\
+          --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
+        runuser -u vaca -- env HOME=/home/vaca flatpak install --user -y \\
+          --noninteractive flathub "$name" || rc=1
+      fi
+      ;;
+    *)
+      say "unknown first boot item: $kind"
+      rc=1
       ;;
   esac
+  if [ "$rc" = 0 ]; then
+    say "installed: $kind $name"
+  else
+    say "failed (next boot tries again): $kind $name"
+    FAIL=1
+    LEFT="$LEFT$kind${name:+ $name}
+"
+  fi
 done < "$LIST"
-rm -f "$LIST"
-systemctl disable vaca-firstboot.service 2>/dev/null || true
+if [ "$FAIL" = 0 ]; then
+  rm -f "$LIST"
+  systemctl disable vaca-firstboot.service 2>/dev/null || true
+else
+  printf '%s' "$LEFT" > "$LIST"
+fi
 """
 
 FIRSTBOOT_UNIT = """[Unit]
@@ -691,6 +895,79 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 """
+
+
+def stream_apps_config(server, apps):
+    """Config for apps that run on the server and stream to this computer."""
+    return {"mode": "stream", "server": (server or "").strip(),
+            "apps": list(apps)}
+
+
+def setup_stream_apps(root, server, apps, log=print):
+    """Write the streamed app list on the target (etc/vaca)."""
+    d = os.path.join(root, "etc/vaca")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, "stream-apps.json")
+    with open(p, "w") as f:
+        json.dump(stream_apps_config(server, apps), f, indent=2)
+    os.chmod(p, 0o644)
+    log("  stream apps from %s: %s" % (server, ", ".join(apps)))
+    return p
+
+
+def updater_source():
+    """The signed Vaca updater that ships next to the installer, if present."""
+    p = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                     "vaca-updater")
+    return p if os.path.isfile(p) else ""
+
+
+def setup_updater(root, src="", log=print):
+    """Put the signed Vaca updater in the new system (if it is missing)."""
+    dst = os.path.join(root, "usr/local/bin/vaca-updater")
+    if os.path.isfile(dst):
+        os.chmod(dst, 0o755)
+        log("  Vaca updater: already in the rootfs")
+        return dst
+    src = src or updater_source()
+    if not src or not os.path.isfile(src):
+        log("  note: vaca-updater is not next to the installer; Vaca OS "
+            "and Vaca apps updates are skipped at first boot")
+        return None
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copyfile(src, dst)
+    os.chmod(dst, 0o755)
+    log("  Vaca updater: /usr/local/bin/vaca-updater")
+    return dst
+
+
+def setup_repair(root, home_dir, uid, gid, log=print):
+    """Set up the internal OS backup copy and the Vaca Repair watcher."""
+    rd = os.path.join(root, "var/lib/vaca/repair-total")
+    os.makedirs(rd, exist_ok=True)
+    os.chown(rd, int(uid), int(gid))
+    os.chmod(rd, 0o700)
+    cfgp = os.path.join(home_dir, ".config/vaca/repair.json")
+    os.makedirs(os.path.dirname(cfgp), exist_ok=True)
+    with open(cfgp, "w") as f:
+        json.dump(REPAIR_CFG, f, indent=2)
+        f.write("\n")
+    os.chown(cfgp, int(uid), int(gid))
+    os.chmod(cfgp, 0o600)
+    ud = os.path.join(home_dir, ".config/systemd/user")
+    os.makedirs(ud, exist_ok=True)
+    up = os.path.join(ud, "vaca-repair.service")
+    with open(up, "w") as f:
+        f.write(REPAIR_UNIT)
+    os.chown(up, int(uid), int(gid))
+    os.chmod(up, 0o644)
+    wants = os.path.join(ud, "default.target.wants")
+    os.makedirs(wants, exist_ok=True)
+    lk = os.path.join(wants, "vaca-repair.service")
+    if not os.path.lexists(lk):
+        os.symlink("/home/vaca/.config/systemd/user/vaca-repair.service", lk)
+    os.chown(wants, int(uid), int(gid))
+    log("  OS backup: %s (first backup at first boot)" % REPAIR_DIR)
 
 
 def patch_modelhost_units(root):
@@ -980,15 +1257,38 @@ def apply_plan(plan, *, rootfs_path="", cache_dir="/var/tmp/vaca-install",
         apt_pkgs = []
         firstboot = []
         want_winapp = False
+        streaming = plan.get("app_place") == "stream"
+        stream_apps = []
         for aid in apps:
+            if streaming and aid not in VACA_APP_CHECKS:
+                # network boot: the app stays on the server and loads from
+                # it over the network when it starts
+                stream_apps.append(aid)
+                log("  %s: on the server, streamed to this computer" % aid)
+                continue
             if aid in APT_APPS:
                 apt_pkgs += APT_APPS[aid]
             elif aid in SNAP_APPS:
                 firstboot.append("snap %s" % SNAP_APPS[aid])
+            elif aid in FIRSTBOOT_APPS:
+                firstboot += FIRSTBOOT_APPS[aid]
             elif aid in WINE_APPS:
                 want_winapp = True
             elif aid in SERVER_ONLY_APPS:
-                log("  %s: server app, skipped on this client" % aid)
+                if plan.get("role") == "server":
+                    log("  %s: server app (server setup is a later step)"
+                        % aid)
+                else:
+                    log("  %s: server app, skipped on this client" % aid)
+        if "vaca-repair" in apps and not skip_apps:
+            setup_repair(root, home_dir, uid, gid, log=log)
+            firstboot.append("repair-backup")
+        if stream_apps and not skip_apps:
+            setup_stream_apps(root, plan.get("app_server", ""), stream_apps,
+                              log=log)
+        if plan.get("updates", True) and not skip_apps:
+            setup_updater(root, log=log)
+            firstboot.append("updates")
         if (apt_pkgs or want_winapp or firstboot) and not skip_apps:
             if apt_pkgs:
                 log("  apt install: %s" % " ".join(apt_pkgs))
@@ -1243,6 +1543,30 @@ def selftest():
               for a in p["apps"]))
     check("plan LLM default is baremetal",
           p["llm"]["mode"] == "baremetal")
+    check("default swap follows RAM (2 GiB floor, 8 GiB cap)",
+          default_swap_mib(0) == 0 and
+          default_swap_mib(1024**3) == 2048 and
+          default_swap_mib(4 * 1024**3) == 4096 and
+          default_swap_mib(8 * 1024**3) == 8192 and
+          default_swap_mib(64 * 1024**3) == 8192)
+    auto = build_plan(big, True, ram_bytes=8 * 1024**3)
+    check("plan uses the swap size from RAM when none is given",
+          any(x["role"] == "swap" and x["size"] == 8 * 1024**3
+              for x in auto["partitions"]))
+    srvp = build_plan(big, True, role="server", ram_bytes=4 * 1024**3)
+    sids = {a["id"] for a in srvp["apps"] if a["selected"]}
+    check("server role selects the server apps",
+          srvp["role"] == "server" and
+          {"comfyui", "open-webui"} <= sids and "firefox" not in sids)
+    deskp = build_plan(big, True, role="desktop", ram_bytes=4 * 1024**3)
+    dids = {a["id"] for a in deskp["apps"] if a["selected"]}
+    check("desktop role keeps the desktop apps",
+          deskp["role"] == "desktop" and
+          {"firefox", "vaca-chat", "docker", "whaler"} <= dids and
+          "comfyui" not in dids)
+    check("unknown role is an error",
+          any("role" in e for e in build_plan(
+              big, True, role="laptop", ram_bytes=4 * 1024**3)["errors"]))
     srv = build_plan(big, True, llm_mode="server",
                      llm_server="http://192.168.1.234:8080")
     check("LLM server mode is kept",
@@ -1266,7 +1590,7 @@ def selftest():
           all(p["role"] != "bios_grub" for p in bios["partitions"]))
 
     # v0.2: install, downloads, apps
-    check("installer version is 0.4", VERSION == "0.4")
+    check("installer version is 0.10", VERSION == "0.10")
     cfg = three_door_grub_cfg("vmlinuz-7.3.3-vaca1",
                               "initrd.img-7.3.3-vaca1")
     check("grub.cfg has the three Vaca doors",
@@ -1286,7 +1610,7 @@ def selftest():
     check("LLM list has the chat model, adapter, draft, vision",
           len(LLM_FILES) == 5 and
           LLM_FILES[0][0] == "qwen7b-vaca-tone5-q4_k_m.gguf" and
-          LLM_FILES[1][0] == "next9-lora.gguf" and
+          LLM_FILES[1][0] == "next11-lora.gguf" and
           LLM_FILES[1][1] == "adapters" and
           LLM_FILES[2][0] == "qwen2.5-0.5b-instruct-q4_k_m.gguf" and
           LLM_FILES[2][1] == "draft" and
@@ -1294,11 +1618,104 @@ def selftest():
     known = {a[0] for a in APPS}
     check("every app has an install method",
           all((k in known) for k in list(APT_APPS) + list(SNAP_APPS) +
-              list(WINE_APPS) + list(SERVER_ONLY_APPS) +
-              list(VACA_APP_CHECKS)))
+              list(FIRSTBOOT_APPS) + list(WINE_APPS) +
+              list(SERVER_ONLY_APPS) + list(VACA_APP_CHECKS)))
+    check("Docker and Whaler are in the app list and on by default",
+          any(a[0] == "docker" and a[4] for a in APPS) and
+          any(a[0] == "whaler" and a[4] for a in APPS))
+    check("Backup is merged with Vaca Repair in the app list",
+          any(a[0] == "vaca-repair" and "backup" in a[1].lower() and a[4]
+              for a in APPS) and
+          REPAIR_CFG["total_dir"] == "/var/lib/vaca/repair-total" and
+          "vaca-repair watch" in REPAIR_UNIT)
+    check("apps default to this computer on a desktop install",
+          all(a["place"] == "computer" for a in deskp["apps"]
+              if a["id"] in ("firefox", "vaca-chat")) and
+          any(a["id"] == "comfyui" and a["place"] == "server"
+              for a in deskp["apps"]) and
+          deskp["app_place"] == "local")
+    stp = build_plan(big, True, role="desktop", app_place="stream",
+                     app_server="http://192.168.1.234:8080",
+                     ram_bytes=4 * 1024**3,
+                     apps=["vaca-settings", "firefox", "libreoffice"])
+    check("streamed apps are placed on the server",
+          stp["app_place"] == "stream" and
+          stp["app_server"] == "http://192.168.1.234:8080" and
+          all(a["place"] == "server" for a in stp["apps"]
+              if a["selected"] and a["id"] in ("firefox", "libreoffice")) and
+          any(a["id"] == "vaca-settings" and a["place"] == "computer"
+              for a in stp["apps"]) and
+          not stp["errors"])
+    check("streamed apps need a server address",
+          any("server address" in e for e in build_plan(
+              big, True, app_place="stream")["errors"]))
+    check("streamed apps need a desktop install",
+          any("desktop install" in e for e in build_plan(
+              big, True, role="server", app_place="stream",
+              app_server="http://srv:8080")["errors"]))
+    check("unknown app place is an error",
+          any("app place" in e for e in build_plan(
+              big, True, app_place="cloud")["errors"]))
+    check("server role keeps all apps on the server machine",
+          all(a["place"] == "computer" for a in srvp["apps"]))
+    import tempfile
+    tds = tempfile.mkdtemp()
+    try:
+        setup_stream_apps(tds, "http://192.168.1.234:8080",
+                          ["firefox", "libreoffice"], log=lambda *a: None)
+        scfg = json.load(open(os.path.join(tds, "etc/vaca/"
+                                           "stream-apps.json")))
+        check("stream app config is written on the target",
+              scfg["mode"] == "stream" and
+              scfg["server"] == "http://192.168.1.234:8080" and
+              scfg["apps"] == ["firefox", "libreoffice"])
+    finally:
+        shutil.rmtree(tds, ignore_errors=True)
+    check("updates are on by default and can be turned off",
+          p.get("updates") is True and
+          build_plan(big, True, updates=False)["updates"] is False)
+    check("first boot checks and installs updates",
+          "updates)" in FIRSTBOOT_SCRIPT and
+          "apt-get full-upgrade -y -qq" in FIRSTBOOT_SCRIPT and
+          "snap refresh" in FIRSTBOOT_SCRIPT and
+          "flatpak update --user -y" in FIRSTBOOT_SCRIPT and
+          "vaca-updater install --yes" in FIRSTBOOT_SCRIPT)
+    tdu = tempfile.mkdtemp()
+    try:
+        usrc = os.path.join(tdu, "vaca-updater")
+        with open(usrc, "w") as f:
+            f.write("#!/usr/bin/env python3\n")
+        udst = setup_updater(os.path.join(tdu, "root"), usrc,
+                             log=lambda *a: None)
+        check("updater is copied into the new system",
+              bool(udst) and os.path.isfile(udst) and
+              open(udst).read() == open(usrc).read() and
+              os.stat(udst).st_mode & 0o777 == 0o755)
+        with open(udst, "w") as f:
+            f.write("kept\n")
+        setup_updater(os.path.join(tdu, "root"), usrc,
+                      log=lambda *a: None)
+        check("an existing updater in the rootfs is kept",
+              open(udst).read() == "kept\n")
+    finally:
+        shutil.rmtree(tdu, ignore_errors=True)
+    check("first boot makes the first OS backup",
+          "repair-backup" in FIRSTBOOT_SCRIPT and
+          "vaca-repair total --detach" in FIRSTBOOT_SCRIPT and
+          "--to /var/lib/vaca/repair-total" in FIRSTBOOT_SCRIPT)
     check("first boot script installs snap apps",
           "snap install" in FIRSTBOOT_SCRIPT and
           "vaca-firstboot" in FIRSTBOOT_UNIT)
+    check("first boot script installs Docker and flatpak apps",
+          "docker.io docker-compose-v2" in FIRSTBOOT_SCRIPT and
+          "usermod -aG docker vaca" in FIRSTBOOT_SCRIPT and
+          "systemctl enable --now docker.service" in FIRSTBOOT_SCRIPT and
+          "flatpak install" in FIRSTBOOT_SCRIPT and
+          "flathub" in FIRSTBOOT_SCRIPT and
+          FIRSTBOOT_APPS["whaler"] == ["flatpak com.github.sdv43.whaler"])
+    check("first boot script keeps failed items for the next boot",
+          'LEFT="$LEFT$kind' in FIRSTBOOT_SCRIPT and
+          'printf \'%s\' "$LEFT" > "$LIST"' in FIRSTBOOT_SCRIPT)
     server_cfg = server_llm_config("http://192.168.1.234:8080")
     check("server LLM config points at the server",
           server_cfg["profiles"][0]["base_url"] ==
@@ -1397,6 +1814,22 @@ def selftest():
     finally:
         shutil.rmtree(td2, ignore_errors=True)
 
+    tdr = tempfile.mkdtemp()
+    try:
+        hr = os.path.join(tdr, "home/vaca")
+        os.makedirs(hr)
+        setup_repair(tdr, hr, os.getuid(), os.getgid(), log=lambda *a: None)
+        cfgp = os.path.join(hr, ".config/vaca/repair.json")
+        unitp = os.path.join(hr, ".config/systemd/user/vaca-repair.service")
+        lkp = os.path.join(hr, ".config/systemd/user/default.target.wants/"
+                           "vaca-repair.service")
+        check("repair setup writes config, watcher unit and backup folder",
+              json.load(open(cfgp))["total_dir"] == REPAIR_DIR and
+              os.path.isdir(os.path.join(tdr, "var/lib/vaca/repair-total")) and
+              os.path.exists(unitp) and os.path.islink(lkp))
+    finally:
+        shutil.rmtree(tdr, ignore_errors=True)
+
     print("\n%d passed, %d failed" % (ok, bad))
     return 0 if bad == 0 else 1
 
@@ -1427,6 +1860,8 @@ def show_scan():
 
 def show_plan(plan):
     print("Vaca OS install plan  (version %s)" % plan.get("version", "?"))
+    print("  install type : %s" % ROLE_NAMES.get(plan.get("role", "desktop"),
+                                              plan.get("role", "?")))
     print("  boot mode    : %s" % plan.get("mode", "?"))
     print("  table        : %s" % plan.get("table", "?"))
     if plan.get("dual_boot"):
@@ -1447,11 +1882,18 @@ def show_plan(plan):
             p["number"], p["role"], p["size"] / 1024**3,
             p["fstype"] or "-", p["mount"] or "-", p["label"] or "-",
             "  boot" if p.get("boot_flag") else ""))
+    print("  app place    : %s%s" % (
+        APP_PLACES.get(plan.get("app_place", "local"),
+                       plan.get("app_place", "?")),
+        "  " + plan.get("app_server", "") if plan.get("app_server") else ""))
+    print("  updates      : %s" % (
+        "check and install at first boot (Vaca OS, Vaca apps, preinstalled "
+        "apps)" if plan.get("updates", True) else "off"))
     print("  apps:")
     for a in plan.get("apps", []):
-        print("    [%s] %-34s %-5s %s" % (
+        print("    [%s] %-34s %-5s %-6s -> %s" % (
             "x" if a["selected"] else " ", a["name"], a["source"],
-            a["where"]))
+            a["where"], a.get("place", "computer")))
     llm = plan.get("llm", {})
     print("  Vaca LLM     : %s%s" % (
         llm.get("mode", "?"),
@@ -1486,7 +1928,7 @@ def gui(plan_path=PLAN_PATH):
     plan_holder = {"disk": None, "uefi": s["uefi"]}
 
     win = Gtk.Window(title="Install Vaca OS")
-    win.set_default_size(860, 640)
+    win.set_default_size(860, 760)
     win.set_border_width(14)
     outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     win.add(outer)
@@ -1576,7 +2018,10 @@ def gui(plan_path=PLAN_PATH):
     swap_row.pack_start(Gtk.Label(label="Swap, MiB (0 = none):"), False,
                         False, 0)
     swap_spin = Gtk.SpinButton.new_with_range(0, 65536, 256)
-    swap_spin.set_value(0)
+    swap_spin.set_value(default_swap_mib(total_ram_bytes()))
+    swap_spin.set_tooltip_text(
+        "Suggested from this machine's RAM: the RAM size, from 2 GiB to "
+        "8 GiB. Set 0 for no swap partition.")
     swap_row.pack_start(swap_spin, False, False, 0)
     boot_page.pack_start(swap_row, False, False, 0)
 
@@ -1652,12 +2097,83 @@ def gui(plan_path=PLAN_PATH):
     dual_chk.connect("toggled", refresh_boot)
     refresh_boot()
 
-    # --- page 2: apps ---
+    # --- page 2: install type (computer or server) ---
+    type_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    stack.add_titled(type_page, "type", "Install type")
+
+    role_frame = Gtk.Frame(label="Install Vaca OS on this computer or a server")
+    role_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    role_box.set_border_width(6)
+    role_frame.add(role_box)
+    rb_desktop = Gtk.RadioButton.new_with_label_from_widget(
+        None, "Vaca OS Desktop - this computer")
+    rb_server = Gtk.RadioButton.new_with_label_from_widget(
+        rb_desktop, "Vaca OS Server - runs the Vaca LLM and server apps")
+    role_note = Gtk.Label(label=ROLE_NOTES["desktop"], xalign=0)
+    role_note.set_line_wrap(True)
+    role_box.pack_start(rb_desktop, False, False, 0)
+    role_box.pack_start(rb_server, False, False, 0)
+    role_box.pack_start(role_note, False, False, 0)
+    type_page.pack_start(role_frame, False, False, 0)
+    type_next_lbl = Gtk.Label(
+        label="Next pages: Applications, Vaca LLM, Summary. On the Applications "
+              "page you choose if the apps go on this computer, or on the "
+              "server and stream here over the network.", xalign=0)
+    type_next_lbl.set_line_wrap(True)
+    type_page.pack_start(type_next_lbl, False, False, 0)
+
+    def current_role():
+        return "server" if rb_server.get_active() else "desktop"
+
+    # --- page 3: apps ---
     apps_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     stack.add_titled(apps_page, "apps", "Applications")
     apps_page.pack_start(Gtk.Label(
         label="Choose the apps to preinstall on the new system.",
         xalign=0), False, False, 0)
+
+    place_frame = Gtk.Frame(label="Where should the apps run?")
+    place_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    place_box.set_border_width(6)
+    place_frame.add(place_box)
+    rb_app_local = Gtk.RadioButton.new_with_label_from_widget(
+        None, "On this computer (installed on the desktop)")
+    rb_app_stream = Gtk.RadioButton.new_with_label_from_widget(
+        rb_app_local, "On the server, streamed to this computer "
+                      "(network boot: the app loads from the server when run)")
+    place_note = Gtk.Label(label=APP_PLACE_NOTES["local"], xalign=0)
+    place_note.set_line_wrap(True)
+    place_box.pack_start(rb_app_local, False, False, 0)
+    place_box.pack_start(rb_app_stream, False, False, 0)
+    place_box.pack_start(place_note, False, False, 0)
+    app_srv_row = Gtk.Box(spacing=8)
+    app_srv_row.pack_start(Gtk.Label(label="Server address:"), False, False, 0)
+    app_srv_entry = Gtk.Entry()
+    app_srv_entry.set_placeholder_text("http://192.168.1.234:8080")
+    app_srv_entry.set_sensitive(False)
+    app_srv_row.pack_start(app_srv_entry, True, True, 0)
+    place_box.pack_start(app_srv_row, False, False, 0)
+    apps_page.pack_start(place_frame, False, False, 0)
+
+    def refresh_place(*_):
+        server_role = current_role() == "server"
+        if server_role:
+            rb_app_stream.set_sensitive(False)
+            rb_app_local.set_active(True)
+            place_note.set_text(
+                "This machine is the Vaca server. The chosen apps are "
+                "installed here.")
+        else:
+            rb_app_stream.set_sensitive(True)
+            stream = rb_app_stream.get_active()
+            place_note.set_text(
+                APP_PLACE_NOTES["stream" if stream else "local"])
+        app_srv_entry.set_sensitive(
+            not server_role and rb_app_stream.get_active())
+
+    rb_app_local.connect("toggled", refresh_place)
+    rb_app_stream.connect("toggled", refresh_place)
+
     apps_scroll = Gtk.ScrolledWindow()
     apps_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
     apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -1665,6 +2181,17 @@ def gui(plan_path=PLAN_PATH):
     apps_page.pack_start(apps_scroll, True, True, 0)
     app_checks = {}
     for aid, name, source, where, default in APPS:
+        if aid == "vaca-repair":
+            hdr = Gtk.Label()
+            hdr.set_markup("<b>Backup</b>")
+            hdr.set_xalign(0)
+            apps_box.pack_start(hdr, False, False, 6)
+            why = Gtk.Label(
+                label="Vaca Repair watches your files, makes a backup copy "
+                      "of the OS and repairs the OS from that copy.",
+                xalign=0)
+            why.set_line_wrap(True)
+            apps_box.pack_start(why, False, False, 0)
         cb = Gtk.CheckButton(label="%s   [%s, %s]" % (
             name, source, "bare metal" if where == "BM" else "server"))
         cb.set_active(default)
@@ -1674,7 +2201,7 @@ def gui(plan_path=PLAN_PATH):
         apps_box.pack_start(cb, False, False, 0)
         app_checks[aid] = cb
 
-    # --- page 3: LLM location ---
+    # --- page 4: LLM location ---
     llm_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     stack.add_titled(llm_page, "llm", "Vaca LLM")
     llm_page.pack_start(Gtk.Label(
@@ -1701,7 +2228,7 @@ def gui(plan_path=PLAN_PATH):
                   lambda b: srv_entry.set_sensitive(b.get_active()))
     llm_page.pack_start(srv_row, False, False, 0)
 
-    # --- page 4: summary ---
+    # --- page 5: summary ---
     sum_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     stack.add_titled(sum_page, "sum", "Summary")
     sum_view = Gtk.TextView()
@@ -1710,6 +2237,28 @@ def gui(plan_path=PLAN_PATH):
     sum_scroll = Gtk.ScrolledWindow()
     sum_scroll.add(sum_view)
     sum_page.pack_start(sum_scroll, True, True, 0)
+
+    upd_frame = Gtk.Frame(label="Updates")
+    upd_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    upd_box.set_border_width(6)
+    upd_frame.add(upd_box)
+    upd_chk = Gtk.CheckButton(
+        label="Check for and install updates after the install (Vaca OS, "
+              "Vaca apps, and the preinstalled apps)")
+    upd_chk.set_active(True)
+    upd_chk.set_tooltip_text(
+        "At first boot the system checks for updates and installs them.")
+    upd_note = Gtk.Label(
+        label="At first boot the system checks for updates and installs "
+              "them: the OS and preinstalled apt apps (apt), snap apps, "
+              "flatpak apps, and Vaca OS and Vaca apps (signed Vaca OS "
+              "updates). A check that fails runs again at the next boot.",
+        xalign=0)
+    upd_note.set_line_wrap(True)
+    upd_box.pack_start(upd_chk, False, False, 0)
+    upd_box.pack_start(upd_note, False, False, 0)
+    sum_page.pack_start(upd_frame, False, False, 0)
+
     sum_status = Gtk.Label(xalign=0)
     sum_page.pack_start(sum_status, False, False, 0)
 
@@ -1723,30 +2272,69 @@ def gui(plan_path=PLAN_PATH):
             swap_mib=int(swap_spin.get_value()),
             root_label=root_entry.get_text(),
             gpt_table=(gpt_chk.get_active() and not s["uefi"]),
-            dual_boot=dual_chk.get_active(),
+            dual_boot=dual_chk.get_active(), role=current_role(),
             apps=[aid for aid, cb in app_checks.items() if cb.get_active()],
+            app_place=("stream" if (rb_app_stream.get_active() and
+                                   current_role() == "desktop")
+                       else "local"),
+            app_server=app_srv_entry.get_text(),
             llm_mode="server" if rb_srv.get_active() else "baremetal",
-            llm_server=srv_entry.get_text())
+            llm_server=srv_entry.get_text(),
+            updates=upd_chk.get_active())
         return p
 
     def fill_summary():
         p = collect()
         lines = []
+        lines.append("Install type: %s" % ROLE_NAMES.get(
+            p.get("role", "desktop"), p.get("role")))
         lines.append("Boot mode : %s  (%s)" % (p.get("mode"), p.get("table")))
         lines.append("Disk      : %s" % p.get("disk"))
         for x in p.get("partitions", []):
             lines.append("  %-10s %7.2f GiB  %-5s mount=%-10s label=%s" % (
                 x["role"], x["size"] / 1024**3, x["fstype"] or "-",
                 x["mount"] or "-", x["label"] or "-"))
-        names = [a["name"] for a in p["apps"] if a["selected"]]
+        names = ["%s%s" % (a["name"],
+                            " (server, streamed)"
+                            if a.get("place") == "server" and
+                            p.get("app_place") == "stream" else "")
+                 for a in p["apps"] if a["selected"]]
         lines.append("")
         lines.append("Apps (%d): %s" % (len(names), ", ".join(names)))
+        lines.append("App place : %s%s" % (
+            APP_PLACES.get(p.get("app_place", "local"), p.get("app_place")),
+            "  " + p.get("app_server", "")
+            if p.get("app_server") else ""))
         lines.append("Vaca LLM  : %s %s" % (
             p["llm"]["mode"], p["llm"]["server"]))
+        lines.append("Updates   : %s" % (
+            "check and install at first boot (Vaca OS, Vaca apps, "
+            "preinstalled apps)" if p.get("updates", True)
+            else "no updates check"))
         for e in p.get("errors", []):
             lines.append("ERROR: " + e)
         sum_view.get_buffer().set_text("\n".join(lines))
         sum_status.set_text("")
+
+    def apply_role(*_):
+        role = current_role()
+        if role == "server":
+            want = {a[0] for a in APPS
+                    if a[3] == "SRV" or a[0] == "vaca-settings"}
+        else:
+            want = {a[0] for a in APPS if a[4] and a[3] == "BM"}
+        for aid, cb in app_checks.items():
+            cb.set_active(aid in want)
+        role_note.set_text(ROLE_NOTES[role])
+        if role == "server":
+            rb_bm.set_active(True)
+        refresh_place()
+        fill_summary()
+
+    rb_desktop.connect("toggled", apply_role)
+    rb_server.connect("toggled", apply_role)
+    apply_role()
+    upd_chk.connect("toggled", lambda *_: fill_summary())
 
     def on_save(_b):
         p = collect()
@@ -1844,7 +2432,7 @@ def gui(plan_path=PLAN_PATH):
     nav.pack_end(back_btn, False, False, 0)
     outer.pack_end(nav, False, False, 0)
 
-    pages = ["boot", "apps", "llm", "sum"]
+    pages = ["boot", "type", "apps", "llm", "sum"]
 
     def show(name):
         stack.set_visible_child_name(name)
@@ -1865,6 +2453,11 @@ def gui(plan_path=PLAN_PATH):
             p = refresh_boot()
             if p and p.get("errors"):
                 return
+        if cur == "apps" and current_role() == "desktop" and \
+                rb_app_stream.get_active() and \
+                not app_srv_entry.get_text().strip():
+            app_srv_entry.grab_focus()
+            return
         if cur == "llm" and rb_srv.get_active() and \
                 not srv_entry.get_text().strip():
             srv_entry.grab_focus()
@@ -1901,10 +2494,22 @@ def main(argv=None):
     p.add_argument("--esp-mib", type=int, default=DEFAULT_ESP_MIB)
     p.add_argument("--separate-boot", action="store_true")
     p.add_argument("--boot-mib", type=int, default=DEFAULT_BOOT_MIB)
-    p.add_argument("--swap-mib", type=int, default=0)
+    p.add_argument("--swap-mib", type=int, default=None,
+                   help="swap size in MiB (default: from this machine's RAM)")
+    p.add_argument("--role", choices=sorted(ROLE_NAMES),
+                   default="desktop",
+                   help="Vaca OS Desktop or Vaca OS Server")
     p.add_argument("--root-label", default=ROOT_LABEL)
     p.add_argument("--apps", default="",
                    help="comma list of app ids; default = the defaults")
+    p.add_argument("--app-place", choices=sorted(APP_PLACES),
+                   default="local",
+                   help="apps on this computer (local) or on the server, "
+                        "streamed to this computer (stream)")
+    p.add_argument("--app-server", default="",
+                   help="server address for streamed apps")
+    p.add_argument("--no-updates", action="store_true",
+                   help="do not check for updates at first boot")
     p.add_argument("--llm-mode", choices=sorted(LLM_MODES),
                    default="baremetal")
     p.add_argument("--llm-server", default="")
@@ -1993,8 +2598,11 @@ def main(argv=None):
             d, not args.bios, esp_mib=args.esp_mib,
             separate_boot=args.separate_boot, boot_mib=args.boot_mib,
             swap_mib=args.swap_mib, root_label=args.root_label,
-            gpt_table=args.gpt, apps=sel, llm_mode=args.llm_mode,
-            llm_server=args.llm_server, dual_boot=args.dual_boot)
+            gpt_table=args.gpt, apps=sel, role=args.role,
+            app_place=args.app_place, app_server=args.app_server,
+            updates=not args.no_updates,
+            llm_mode=args.llm_mode, llm_server=args.llm_server,
+            dual_boot=args.dual_boot)
         rc = show_plan(plan)
         if args.save and not plan.get("errors"):
             save_plan(plan)
