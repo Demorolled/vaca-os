@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VACA compositor
+Comment=picom: transparency for the glass theme
+Exec=picom --backend glx --vsync
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-XFCE-Autostart-enabled=true
+NotShowIn=GNOME;

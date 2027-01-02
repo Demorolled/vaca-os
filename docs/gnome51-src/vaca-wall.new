@@ -1,0 +1,2037 @@
+#!/usr/bin/env python3
+"""vaca-wall — the desktop background, able to move.
+
+    vaca-wall                          pick an animation and play it
+    vaca-wall set SOURCE [--fps N] [--fit zoom|stretch|fit]
+                                       remember it and start it now
+    vaca-wall play SOURCE [--fps N] [--fit zoom|stretch|fit]
+                                       play it in this terminal, Ctrl-C to stop
+    vaca-wall layout [--base PATH] [--fps N]
+                                       animate the pictures placed on the desktop
+    vaca-wall resume                   start the remembered animation, if enabled
+    vaca-wall stop                     stop, and put the still wallpaper back
+    vaca-wall status                   what is playing, and where
+    vaca-wall selftest                 the checks that need no screen
+
+SOURCE is an animated GIF, an animated WebP or APNG, or a folder of still
+frames (played in name order at --fps). Frames are decoded once, scaled and
+cropped to each monitor, and cached as JPEG under ~/.cache/vaca/wall; playing
+is then only handing xfdesktop the next file through xfconf.
+
+Why this shape: xfdesktop draws one still image per monitor and has no
+animation of its own, but it repaints immediately when that image changes. A
+1440p frame costs it about 20 ms to load, so 8 fps is a calm default and 12 fps
+is about the point where the desktop starts to feel the work. A larger rate is
+allowed, not recommended, and printed as a warning.
+
+`layout` is the same player for the theme creator's placed pictures. It reads
+~/.config/vaca/background.json, uses the theme wallpaper named by --base as
+the still background, and gives every moving placed picture its own timeline:
+an animated GIF, WebP or APNG is decoded frame by frame, and an MP4/WebM is
+decoded through OpenCV when it is installed. Still pictures are pasted onto
+every frame. The result is a normal frame cache, so `stop` and `resume` behave
+exactly as they do for a full-screen animation.
+
+What is saved: ~/.config/vaca/wall.json says which source, at what rate and
+fit, and which still image each monitor had before the animation started.
+`stop` puts those stills back, and the autostart entry runs `resume`, so an
+animation chosen once comes back at login until it is stopped.
+
+Applying a theme sets a still wallpaper; stop the animation first, or it will
+keep painting over the theme (the same is true of any still chosen by hand).
+
+GNOME (Wayland): when the session is GNOME, or ~/.local/state/vaca/gnome-session
+exists, the wallpaper is one picture for the whole screen and is set through
+gsettings (org.gnome.desktop.background picture-uri, picture-uri-dark,
+picture-options zoom) instead of xfconf. An animation plays by rewriting
+those keys per frame, which is slower than xfdesktop: keep 8 fps or lower.
+"""
+import argparse
+import bisect
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+try:
+    from PIL import Image
+except ImportError:                                       # pragma: no cover
+    Image = None
+
+CONFIG = os.environ.get("VASSIST_WALL_CONFIG") or os.path.expanduser(
+    "~/.config/vaca/wall.json")
+CACHE_ROOT = os.environ.get("VASSIST_WALL_CACHE") or os.path.expanduser(
+    "~/.cache/vaca/wall")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+BACKGROUND = os.environ.get("VASSIST_BACKGROUND_CONFIG") or os.path.expanduser(
+    "~/.config/vaca/background.json")
+CHANNEL = "xfce4-desktop"
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif",
+              ".tiff", ".apng"}
+MOVIE_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"}
+DEFAULT_FPS = 8
+MAX_FPS = 30
+MAX_FRAMES = 240
+VERSION = 1
+
+
+class Background(Exception):
+    """Something the person can fix: a bad source, no display, no session."""
+
+
+def say(message):
+    print(message, flush=True)
+
+
+# ── the session and its wallpaper ────────────────────────────────────────────
+
+def _bus_for_display(display):
+    """The D-Bus address of the session that owns this X display.
+
+    A seat started by lightdm can have its own bus (this image's real monitor
+    runs on /tmp/dbus-…), while ssh inherits the login session's bus. Setting
+    xfconf through the wrong one writes the file and repaints nothing, so the
+    display decides: find a process looking at it and borrow that bus.
+    """
+    if not display:
+        return None
+    best, best_score = None, 0
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        try:
+            with open("/proc/%d/environ" % pid, "rb") as handle:
+                raw = handle.read().split(b"\0")
+            with open("/proc/%d/comm" % pid, encoding="utf-8",
+                      errors="replace") as handle:
+                comm = handle.read().strip()
+        except OSError:
+            continue
+        values = {}
+        for item in raw:
+            if b"=" in item:
+                key, value = item.split(b"=", 1)
+                values[key.decode()] = value.decode(errors="replace")
+        if values.get("DISPLAY") != display:
+            continue
+        bus = values.get("DBUS_SESSION_BUS_ADDRESS")
+        if not bus or not bus.startswith("unix:path="):
+            continue
+        path = bus[len("unix:path="):].split(",")[0]
+        if not os.path.exists(path):
+            continue
+        score = 2 if comm in ("xfce4-session", "xfdesktop", "xfwm4",
+                              "lightdm") else 1
+        if score > best_score:
+            best, best_score = bus, score
+    return best
+
+
+def session_env():
+    env = os.environ.copy()
+    bus = _bus_for_display(env.get("DISPLAY"))
+    if bus:
+        env["DBUS_SESSION_BUS_ADDRESS"] = bus
+    return env
+
+
+def xfconf(env, args, timeout=8):
+    return subprocess.run(["xfconf-query", "-c", CHANNEL] + args, env=env,
+                          capture_output=True, text=True, timeout=timeout,
+                          check=False)
+
+
+def xfconf_get(env, key):
+    done = xfconf(env, ["-p", key])
+    if done.returncode != 0:
+        return None
+    return (done.stdout or "").strip()
+
+
+def xfconf_set(env, key, value, kind=None):
+    done = xfconf(env, ["-p", key, "-s", str(value)])
+    if done.returncode == 0:
+        return True
+    if kind:
+        done = xfconf(env, ["-p", key, "-n", "-t", kind, "-s", str(value)])
+        return done.returncode == 0
+    return False
+
+
+GNOME_BG = "org.gnome.desktop.background"
+
+
+def gnome_mode():
+    """True when the wallpaper is drawn by GNOME, not by xfdesktop.
+
+    VASSIST_WALL_BACKEND=gnome|xfce forces the answer (tests and scripts).
+    """
+    forced = os.environ.get("VASSIST_WALL_BACKEND", "").strip().lower()
+    if forced in ("gnome", "xfce"):
+        return forced == "gnome"
+    if "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+        return True
+    return os.path.exists(os.path.expanduser(
+        "~/.local/state/vaca/gnome-session"))
+
+
+def gsettings(env, args, timeout=8):
+    return subprocess.run(["gsettings"] + args, env=env,
+                          capture_output=True, text=True, timeout=timeout,
+                          check=False)
+
+
+def gnome_get(env, key):
+    done = gsettings(env, ["get", GNOME_BG, key])
+    if done.returncode != 0:
+        return None
+    value = (done.stdout or "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
+
+
+def gnome_set(env, key, value):
+    done = gsettings(env, ["set", GNOME_BG, key, str(value)])
+    return done.returncode == 0
+
+
+def file_uri(path):
+    if str(path).startswith("file://"):
+        return str(path)
+    return "file://" + urllib.parse.quote(os.path.abspath(path))
+
+
+def last_image_keys(env):
+    listing = xfconf(env, ["-l"])
+    return [line.strip() for line in (listing.stdout or "").splitlines()
+            if line.strip().endswith("/last-image")]
+
+
+def style_key(image_key):
+    if image_key == "gnome":
+        return "gnome:style"
+    return image_key.replace("/last-image", "/image-style")
+
+
+def parse_monitors(text):
+    """xrandr --listmonitors, as name and pixel rectangle."""
+    found = []
+    for line in text.splitlines():
+        # " 0: +*DP-2 2560/697x1440/392+0+0  DP-2" — index, flags+name,
+        # geometry, then the name again (without the flags).
+        parts = line.split()
+        if len(parts) < 3 or not parts[0].endswith(":"):
+            continue
+        name = parts[1].lstrip("+*")
+        match = re.match(r"(\d+)/\d+x(\d+)/\d+\+(-?\d+)\+(-?\d+)", parts[2])
+        if not match:
+            continue
+        found.append({"name": name, "width": int(match.group(1)),
+                      "height": int(match.group(2)),
+                      "x": int(match.group(3)), "y": int(match.group(4))})
+    return found
+
+
+def screen_monitors(env):
+    done = subprocess.run(["xrandr", "--listmonitors"], env=env,
+                          capture_output=True, text=True, timeout=8,
+                          check=False)
+    return parse_monitors(done.stdout or "")
+
+
+def screen_size(env):
+    done = subprocess.run(["xdpyinfo"], env=env, capture_output=True,
+                          text=True, timeout=8, check=False)
+    match = re.search(r"dimensions:\s+(\d+)x(\d+) pixels", done.stdout or "")
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def gnome_target(env):
+    """GNOME has one wallpaper for the whole screen: the bounding box of all
+    monitors. xrandr works through XWayland and reports that box as one output.
+    """
+    monitors = screen_monitors(env)
+    if monitors:
+        width = max(m["x"] + m["width"] for m in monitors)
+        height = max(m["y"] + m["height"] for m in monitors)
+        return {"key": "gnome", "name": "screen", "width": width,
+                "height": height}
+    size = screen_size(env)
+    if not size:
+        raise Background("cannot read the screen size (no xrandr or xdpyinfo)")
+    return {"key": "gnome", "name": "screen", "width": size[0],
+            "height": size[1]}
+
+
+def targets_for(env):
+    """The wallpaper key and pixel size each active monitor actually draws."""
+    if gnome_mode():
+        return [gnome_target(env)]
+    keys = last_image_keys(env)
+    monitors = screen_monitors(env)
+    if not keys and not monitors:
+        raise Background("this session has no xfce4-desktop wallpaper keys "
+                         "(is xfdesktop running?)")
+    targets, used = [], set()
+    if monitors:
+        for monitor in monitors:
+            # One key per output name. A monitor with no key of its own is
+            # not borrowing another monitor's: xfdesktop ignores those and
+            # falls back to a stock wallpaper, so the key has to be named
+            # after this output and created (xfconf_set with a type does that).
+            # This is why a Virtual-1 seat showed Ubuntu's default while the
+            # DP-2 seat obeyed the theme.
+            key = "/backdrop/screen0/monitor%s/workspace0/last-image" % (
+                monitor["name"],)
+            if key in used:
+                continue
+            used.add(key)
+            targets.append({"key": key, "name": monitor["name"],
+                            "width": monitor["width"],
+                            "height": monitor["height"]})
+        return targets
+    size = screen_size(env)
+    if not size:
+        raise Background("cannot read the screen size (no xrandr or xdpyinfo)")
+    for key in keys:
+        if key in used:
+            continue
+        used.add(key)
+        targets.append({"key": key, "name": "screen", "width": size[0],
+                        "height": size[1]})
+    return targets
+
+
+def _ours(path):
+    """True for a frame this tool itself painted, not a picture a person chose."""
+    if not path:
+        return False
+    return path.startswith(CACHE_ROOT.rstrip("/") + "/")
+
+
+def capture_stills(env, targets, previous=None):
+    """What each monitor showed before the animation, to put back on stop.
+
+    A frame this tool painted earlier is not a wallpaper to return to: on a
+    second `set` the desktop already showed one of our frames. Remembering it
+    made `stop` paint a frozen video frame forever. Such a frame is replaced by
+    the still kept from the run before, or by nothing, and `stop` then shows the
+    colour that is set.
+    """
+    stills = {}
+    previous = previous or {}
+    if gnome_mode():
+        image = gnome_get(env, "picture-uri")
+        style = gnome_get(env, "picture-options")
+        if _ours(image.replace("file://", "") if image else ""):
+            before = previous.get("gnome")
+            if (isinstance(before, dict) and before.get("image")
+                    and not _ours(before["image"].replace("file://", ""))):
+                image = before["image"]
+                style = before.get("style") or style
+            else:
+                image = None
+        return {"gnome": {"image": image, "style": style}}
+    for target in targets:
+        key = target["key"]
+        image = xfconf_get(env, key)
+        style = xfconf_get(env, style_key(key))
+        if _ours(image):
+            before = previous.get(key)
+            if (isinstance(before, dict) and before.get("image")
+                    and not _ours(before["image"])):
+                image = before["image"]
+                style = before.get("style") or style
+            else:
+                image = None
+        stills[key] = {"image": image, "style": style}
+    return stills
+
+
+def restore_stills(env, stills, cache_prefix=None):
+    """Put the old wallpaper back, unless a person has chosen another since.
+
+    Two checks keep `stop` from undoing a choice made by hand. A colour is
+    chosen by changing `image-style`, not `last-image`, so the image alone says
+    nothing: the style decides. If the style is not the zoom this tool paints
+    with, the person has chosen a colour or another fit and it is left alone.
+    """
+    if gnome_mode():
+        item = (stills or {}).get("gnome")
+        if not isinstance(item, dict):
+            return
+        image = item.get("image")
+        style = item.get("style") or "zoom"
+        current = gnome_get(env, "picture-uri")
+        if cache_prefix and current and not current.startswith(cache_prefix):
+            return
+        if not image:
+            return
+        gnome_set(env, "picture-uri", image)
+        gnome_set(env, "picture-uri-dark", image)
+        gnome_set(env, "picture-options", style)
+        return
+    for key, item in (stills or {}).items():
+        image = item.get("image") if isinstance(item, dict) else None
+        style = item.get("style") if isinstance(item, dict) else None
+        current = xfconf_get(env, key)
+        current_style = xfconf_get(env, style_key(key))
+        if current_style not in (None, "", "5"):
+            continue
+        if cache_prefix and current and not current.startswith(cache_prefix):
+            continue
+        if not image:
+            # Only our own frame is on screen: show the colour under it again.
+            if current and _ours(current):
+                xfconf_set(env, style_key(key), "0", "int")
+            continue
+        xfconf_set(env, key, image, "string")
+        if style not in (None, ""):
+            xfconf_set(env, style_key(key), style, "int")
+
+
+def paint(env, target, path):
+    if gnome_mode():
+        uri = file_uri(path)
+        ok = gnome_set(env, "picture-uri", uri)
+        gnome_set(env, "picture-uri-dark", uri)
+        gnome_set(env, "picture-options", "zoom")
+        return ok
+    return xfconf_set(env, target["key"], path, "string")
+
+
+# ── frames: read once, cache at monitor size ─────────────────────────────────
+
+def _is_image(name):
+    return os.path.splitext(name)[1].lower() in IMAGE_EXTS
+
+
+def _source_identity(source):
+    if os.path.isdir(source):
+        files = []
+        for name in sorted(os.listdir(source)):
+            path = os.path.join(source, name)
+            if _is_image(name) and os.path.isfile(path):
+                stat = os.stat(path)
+                files.append([name, stat.st_size, stat.st_mtime_ns])
+        return [os.path.realpath(source), files]
+    stat = os.stat(source)
+    return [os.path.realpath(source), stat.st_size, stat.st_mtime_ns]
+
+
+def timeline(source, fps, max_frames=MAX_FRAMES):
+    """One entry per frame that will be shown, with the time it stays up."""
+    if os.path.isdir(source):
+        names = [name for name in sorted(os.listdir(source))
+                 if _is_image(name) and os.path.isfile(
+                     os.path.join(source, name))]
+        if not names:
+            raise Background("that folder has no images in it")
+        delay = max(10, int(round(1000.0 / fps)))
+        return [{"path": os.path.join(source, name), "index": None,
+                 "delay": delay} for name in names]
+    if os.path.splitext(str(source))[1].lower() in MOVIE_EXTS:
+        entries = movie_timeline(source, fps, max_frames)
+        if not entries:
+            raise Background("cannot read %s as a movie"
+                             % os.path.basename(source))
+        return entries
+    try:
+        handle = Image.open(source)
+    except (OSError, ValueError) as error:
+        raise Background("cannot read %s: %s" % (source, error))
+    count = getattr(handle, "n_frames", 1)
+    if count < 2:
+        raise Background("%s is not animated; use a GIF, an animated WebP or "
+                         "APNG, or a folder of frames" % os.path.basename(source))
+    durations = []
+    for index in range(count):
+        handle.seek(index)
+        delay = handle.info.get("duration") or 0
+        if delay <= 0:
+            delay = 1000.0 / fps
+        durations.append(int(delay))
+    cap = 1000.0 / fps
+    average = sum(durations) / float(count)
+    if average < cap:
+        factor = cap / average
+        durations = [max(10, int(round(delay * factor)))
+                     for delay in durations]
+    if count <= max_frames:
+        indices = list(range(count))
+    else:
+        step = int(math.ceil(count / float(max_frames)))
+        indices = list(range(0, count, step))[:max_frames]
+    entries = []
+    for position, index in enumerate(indices):
+        end = indices[position + 1] if position + 1 < len(indices) else count
+        entries.append({"path": source, "index": index,
+                        "delay": sum(durations[index:end])})
+    return entries
+
+
+def _has_cv2():
+    try:
+        import cv2                                       # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def movie_timeline(source, fps, max_frames=MAX_FRAMES):
+    """One entry per movie frame the desktop shows, at the rate it asks for.
+
+    A movie has no frames until they are decoded, so this only counts and
+    spaces them: the cache build does the decoding, in order, once.
+    """
+    info = _video_info(source)
+    if info is None:
+        if not _has_cv2():
+            raise Background(
+                "movies need OpenCV to decode on this machine (install "
+                "python3-opencv, or save the clip as an animated GIF/WebP)")
+        raise Background("cannot read %s as a movie" % os.path.basename(source))
+    delay = max(10, int(round(1000.0 / fps)))
+    wanted = max(1, min(max_frames, int(round(info["duration"] * fps))))
+    step = max(1.0, info["fps"] / float(fps))
+    entries, seen = [], set()
+    for number in range(wanted):
+        index = min(info["count"] - 1, int(round(number * step)))
+        if index in seen:
+            continue
+        seen.add(index)
+        entries.append({"path": source, "movie": index, "delay": delay})
+    return entries
+
+
+class _MovieReader:
+    """The frames of one movie, in the order a cache build asks for them."""
+
+    def __init__(self, path):
+        import cv2
+        cv2.setNumThreads(0)
+        self.cv2 = cv2
+        self.capture = cv2.VideoCapture(path)
+        self.index = -1
+        self.last = None
+        if not self.capture.isOpened():
+            raise Background("cannot open the video %s"
+                             % os.path.basename(path))
+
+    def frame(self, index):
+        if index == self.index and self.last is not None:
+            return self.last
+        if index < self.index:
+            self.capture.set(self.cv2.CAP_PROP_POS_FRAMES, 0)
+            self.index = -1
+        while self.index < index:
+            if not self.capture.grab():
+                break
+            self.index += 1
+        ok, frame = self.capture.retrieve()
+        if not ok or frame is None:
+            return self.last
+        rgb = self.cv2.cvtColor(frame, self.cv2.COLOR_BGR2RGB)
+        self.last = Image.fromarray(rgb)
+        return self.last
+
+    def close(self):
+        self.capture.release()
+
+
+def open_frame(entry):
+    handle = Image.open(entry["path"])
+    if entry["index"] is not None:
+        handle.seek(entry["index"])
+    return handle
+
+
+def render(image, width, height, fit):
+    if image.mode in ("RGBA", "LA", "P"):
+        image = image.convert("RGBA")
+        flat = Image.new("RGB", image.size, (0, 0, 0))
+        flat.paste(image, mask=image.split()[-1])
+        image = flat
+    else:
+        image = image.convert("RGB")
+    if image.size == (width, height):
+        return image
+    method = Image.Resampling.BICUBIC
+    if fit == "stretch":
+        return image.resize((width, height), method)
+    if fit == "fit":
+        scale = min(width / float(image.width), height / float(image.height))
+        size = (max(1, int(round(image.width * scale))),
+                max(1, int(round(image.height * scale))))
+        scaled = image.resize(size, method)
+        canvas = Image.new("RGB", (width, height), (0, 0, 0))
+        canvas.paste(scaled, ((width - size[0]) // 2,
+                              (height - size[1]) // 2))
+        return canvas
+    scale = max(width / float(image.width), height / float(image.height))
+    size = (max(width, int(round(image.width * scale))),
+            max(height, int(round(image.height * scale))))
+    scaled = image.resize(size, method)
+    left = (size[0] - width) // 2
+    top = (size[1] - height) // 2
+    return scaled.crop((left, top, left + width, top + height))
+
+
+def _file_identity(path):
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return [os.path.realpath(path), None]
+    return [os.path.realpath(path), stat.st_size, stat.st_mtime_ns]
+
+
+def theme_wallpaper():
+    """The still wallpaper of the theme this desktop is wearing, if known."""
+    path = os.path.expanduser("~/.config/vaca/theme.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    name = str((data or {}).get("name") or "").strip()
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+    if not name:
+        return None
+    return os.path.expanduser("~/.local/share/vassist/wallpapers/%s.png" % name)
+
+
+def _image_timing(path):
+    """How long an animated image runs, and when each of its frames starts."""
+    try:
+        with Image.open(path) as handle:
+            count = int(getattr(handle, "n_frames", 1) or 1)
+            if count < 2:
+                return None
+            durations = []
+            for index in range(count):
+                handle.seek(index)
+                delay = handle.info.get("duration") or 0
+                try:
+                    delay = int(round(float(delay)))
+                except (TypeError, ValueError):
+                    delay = 0
+                durations.append(max(10, delay) if delay > 0
+                                 else int(round(1000.0 / DEFAULT_FPS)))
+    except (OSError, ValueError, EOFError):
+        return None
+    starts, total = [], 0
+    for delay in durations:
+        starts.append(total)
+        total += delay
+    return {"count": count, "durations": durations, "starts": starts,
+            "total": max(1, total)}
+
+
+def _video_info(path):
+    """Frame count and rate of a movie, using the OpenCV this image ships."""
+    try:
+        import cv2
+        cv2.setNumThreads(0)
+    except ImportError:
+        return None
+    capture = cv2.VideoCapture(path)
+    if not capture.isOpened():
+        capture.release()
+        return None
+    try:
+        native = float(capture.get(cv2.CAP_PROP_FPS) or 0) or 24.0
+        count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    finally:
+        capture.release()
+    if count < 2:
+        return None
+    return {"kind": "video", "fps": native, "count": count,
+            "duration": count / native}
+
+
+def picture_motion(path):
+    """How a placed picture moves, or None when it is a still."""
+    suffix = os.path.splitext(str(path))[1].lower()
+    if suffix in MOVIE_EXTS:
+        info = _video_info(path)
+        if info:
+            info["kind"] = "video"
+        return info
+    if suffix not in IMAGE_EXTS:
+        return None
+    timing = _image_timing(path)
+    if timing is None:
+        return None
+    return {"kind": "image", "timing": timing,
+            "duration": timing["total"] / 1000.0}
+
+
+def _layout_layers():
+    """The placed pictures from the theme creator, as placed boxes.
+
+    The creator writes ~/.config/vaca/background.json; this is the same file
+    the still wallpaper is drawn from, so an animation and a still agree about
+    where a picture sits. An unreadable layer is skipped, never fatal.
+    """
+    try:
+        with open(BACKGROUND, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    layers = []
+    for item in (data.get("layers") if isinstance(data, dict) else []) or []:
+        if not isinstance(item, dict):
+            continue
+        source = str(item.get("source") or "").strip()
+        if not source:
+            continue
+
+        def number(key, default):
+            try:
+                return float(item.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        x = min(1.0, max(0.0, number("x", 0.0)))
+        y = min(1.0, max(0.0, number("y", 0.0)))
+        width = min(1.0, max(0.01, number("width", 0.3)))
+        height = min(1.0, max(0.01, number("height", 0.3)))
+        x = min(x, 1.0 - width)
+        y = min(y, 1.0 - height)
+        layers.append({"source": source, "x": x, "y": y,
+                       "width": width, "height": height})
+    return layers
+
+
+def _layout_identity():
+    try:
+        stat = os.stat(BACKGROUND)
+    except OSError:
+        return []
+    identity = [stat.st_mtime_ns, stat.st_size]
+    for layer in _layout_layers():
+        try:
+            source = os.stat(layer["source"])
+            identity.append([layer["source"], source.st_mtime_ns,
+                             source.st_size])
+        except OSError:
+            identity.append([layer["source"], None])
+    return identity
+
+
+def _layout_cache_dir(base, layers, fps, targets, frame_count):
+    identity = [VERSION, "layout", fps, frame_count,
+                _file_identity(base),
+                [[t["key"], t["width"], t["height"]] for t in targets],
+                [[layer["source"], layer["x"], layer["y"], layer["width"],
+                  layer["height"], _file_identity(layer["source"])]
+                 for layer in layers]]
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True)
+                            .encode("utf-8")).hexdigest()[:16]
+    return os.path.join(CACHE_ROOT, digest)
+
+
+class _StillPicture:
+    def __init__(self, picture, box):
+        self.picture = picture.resize(box, Image.Resampling.BICUBIC)
+
+    def at(self, _seconds):
+        return self.picture
+
+    def close(self):
+        self.picture.close()
+
+
+class _AnimatedPicture:
+    """One animated image, asked for the frame that is up at a time."""
+
+    def __init__(self, path, timing, box):
+        self.handle = Image.open(path)
+        self.timing = timing
+        self.box = box
+
+    def at(self, seconds):
+        local = (seconds * 1000.0) % self.timing["total"]
+        index = bisect.bisect_right(self.timing["starts"], local) - 1
+        index = max(0, min(self.timing["count"] - 1, index))
+        self.handle.seek(index)
+        picture = self.handle.convert("RGBA")
+        if picture.size != self.box:
+            picture = picture.resize(self.box, Image.Resampling.BICUBIC)
+        return picture
+
+    def close(self):
+        self.handle.close()
+
+
+class _VideoPicture:
+    """A movie read forward, retrieving only the frames the desktop shows."""
+
+    def __init__(self, path, info, box):
+        import cv2
+        cv2.setNumThreads(0)
+        self.cv2 = cv2
+        self.capture = cv2.VideoCapture(path)
+        self.native = info["fps"]
+        self.count = info["count"]
+        self.total = max(0.04, info["duration"])
+        self.box = box
+        self.index = -1
+        self.last = None
+        if not self.capture.isOpened():
+            raise Background("cannot open video %s" % os.path.basename(path))
+
+    def _reset(self):
+        self.capture.set(self.cv2.CAP_PROP_POS_FRAMES, 0)
+        self.index = -1
+
+    def at(self, seconds):
+        target = int((seconds % self.total) * self.native)
+        target = max(0, min(self.count - 1, target))
+        if target < self.index:
+            self._reset()
+        guard = 0
+        while self.index < target and guard < 100000:
+            if not self.capture.grab():
+                break
+            self.index += 1
+            guard += 1
+        ok, frame = self.capture.retrieve()
+        if not ok or frame is None:
+            return self.last
+        rgb = self.cv2.cvtColor(frame, self.cv2.COLOR_BGR2RGB)
+        picture = Image.fromarray(rgb).convert("RGBA")
+        if picture.size != self.box:
+            picture = picture.resize(self.box, Image.Resampling.BICUBIC)
+        self.last = picture
+        return picture
+
+    def close(self):
+        self.capture.release()
+
+
+def build_layout_cache(base, layers, fps, targets, max_frames=MAX_FRAMES,
+                       quiet=False):
+    """Composite moving placed pictures over a still wallpaper, once."""
+    if Image is None:
+        raise Background("python3-pil is not installed")
+    base = os.path.abspath(os.path.expanduser(base))
+    if not os.path.isfile(base):
+        raise Background("no such wallpaper: %s" % base)
+    moving = []
+    for layer in layers:
+        info = picture_motion(layer["source"])
+        if info is not None:
+            moving.append(info)
+    if not moving:
+        raise Background("none of the placed pictures move")
+    duration = max(float(info.get("duration") or 0.0) for info in moving)
+    duration = max(0.25, min(30.0, duration))
+    frame_count = max(2, min(max_frames, int(math.ceil(duration * fps))))
+    directory = _layout_cache_dir(base, layers, fps, targets, frame_count)
+    manifest_path = os.path.join(directory, "manifest.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        if saved.get("version") == VERSION:
+            if all(os.path.exists(os.path.join(directory, name))
+                   for frame in saved["frames"] for name in frame["files"]):
+                return saved, directory
+    except (OSError, ValueError, KeyError):
+        pass
+    os.makedirs(CACHE_ROOT, exist_ok=True)
+    temporary = "%s.tmp-%d" % (directory, os.getpid())
+    shutil.rmtree(temporary, ignore_errors=True)
+    os.makedirs(temporary)
+    tags = []
+    for number, target in enumerate(targets):
+        tag = re.sub(r"[^A-Za-z0-9_.-]", "_", target.get("name")
+                     or "screen%d" % number)
+        tag = "%s-%dx%d" % (tag, target["width"], target["height"])
+        if tag in tags:
+            tag = "%s-%d" % (tag, number)
+        tags.append(tag)
+        os.makedirs(os.path.join(temporary, tag))
+    if not quiet:
+        print("preparing %d layout frame%s for %s ..." % (
+            frame_count, "" if frame_count == 1 else "s",
+            ", ".join("%s %dx%d" % (t.get("name", "screen"), t["width"],
+                                    t["height"]) for t in targets)),
+            file=sys.stderr, flush=True)
+    delay = int(round(1000.0 / fps))
+    drawn_targets = 0
+    step = max(1, frame_count // 10)
+    try:
+        for index, target in enumerate(targets):
+            width, height = target["width"], target["height"]
+            try:
+                with Image.open(base) as handle:
+                    base_frame = render(handle, width, height, "zoom").copy()
+            except (OSError, ValueError) as error:
+                raise Background("cannot read the wallpaper %s: %s" % (
+                    os.path.basename(base), error))
+            streams = []
+            for layer in layers:
+                box_w = max(1, int(round(layer["width"] * width)))
+                box_h = max(1, int(round(layer["height"] * height)))
+                position = (int(round(layer["x"] * width)),
+                            int(round(layer["y"] * height)))
+                info = picture_motion(layer["source"])
+                try:
+                    if info is None:
+                        with Image.open(layer["source"]) as handle:
+                            picture = handle.convert("RGBA")
+                            stream = _StillPicture(picture, (box_w, box_h))
+                    elif info["kind"] == "video":
+                        stream = _VideoPicture(layer["source"], info,
+                                               (box_w, box_h))
+                    else:
+                        stream = _AnimatedPicture(layer["source"],
+                                                  info["timing"],
+                                                  (box_w, box_h))
+                except (OSError, ValueError, Background):
+                    continue
+                streams.append((stream, box_w, box_h, position))
+            if not streams:
+                continue
+            try:
+                for number in range(frame_count):
+                    seconds = number / float(fps)
+                    canvas = base_frame.convert("RGBA")
+                    for stream, box_w, box_h, position in streams:
+                        picture = stream.at(seconds)
+                        if picture is None:
+                            continue
+                        if picture.size != (box_w, box_h):
+                            picture = picture.resize(
+                                (box_w, box_h), Image.Resampling.BICUBIC)
+                        canvas.paste(picture, position, picture)
+                    name = "%s/frame-%04d.jpg" % (tags[index], number)
+                    canvas.convert("RGB").save(os.path.join(temporary, name),
+                                               "JPEG", quality=88,
+                                               optimize=False)
+                    if not quiet and (number + 1) % step == 0:
+                        sys.stderr.write("  %d%%" % ((number + 1) * 100
+                                                     // frame_count))
+                        sys.stderr.flush()
+                drawn_targets += 1
+            finally:
+                for stream, _w, _h, _pos in streams:
+                    stream.close()
+        if not quiet:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+        if not drawn_targets:
+            raise Background("no placed picture could be drawn")
+        manifest = {"version": VERSION, "mode": "layout", "base": base,
+                    "fps": fps, "fit": "zoom",
+                    "created": int(time.time()),
+                    "targets": [{"key": t["key"], "name": t.get("name", ""),
+                                 "width": t["width"], "height": t["height"]}
+                                for t in targets],
+                    "frames": [{"delay": delay,
+                                "files": ["%s/frame-%04d.jpg" % (tags[i], n)
+                                          for i in range(len(targets))]}
+                               for n in range(frame_count)]}
+        with open(os.path.join(temporary, "manifest.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump(manifest, handle, indent=2)
+        shutil.rmtree(directory, ignore_errors=True)
+        os.replace(temporary, directory)
+        prune_cache(keep=directory)
+        return manifest, directory
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+
+
+def cache_dir_for(source, fps, fit, targets, max_frames=MAX_FRAMES):
+    identity = [VERSION, _source_identity(source), fps, fit, max_frames,
+                [[t["key"], t["width"], t["height"]] for t in targets],
+                _layout_identity()]
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True)
+                            .encode("utf-8")).hexdigest()[:16]
+    return os.path.join(CACHE_ROOT, digest)
+
+
+def build_cache(source, fps, fit, targets, max_frames=MAX_FRAMES,
+                quiet=False):
+    """Decode every frame once; return (manifest, cache directory)."""
+    if Image is None:
+        raise Background("python3-pil is not installed")
+    source = os.path.abspath(os.path.expanduser(source))
+    if not os.path.exists(source):
+        raise Background("no such file or folder: %s" % source)
+    directory = cache_dir_for(source, fps, fit, targets, max_frames)
+    manifest_path = os.path.join(directory, "manifest.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        if saved.get("version") == VERSION:
+            if all(os.path.exists(os.path.join(directory, frame["files"][i]))
+                   for frame in saved["frames"]
+                   for i in range(len(targets))):
+                return saved, directory
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    entries = timeline(source, fps, max_frames)
+    os.makedirs(CACHE_ROOT, exist_ok=True)
+    temporary = "%s.tmp-%d" % (directory, os.getpid())
+    shutil.rmtree(temporary, ignore_errors=True)
+    os.makedirs(temporary)
+    tags = []
+    for number, target in enumerate(targets):
+        tag = re.sub(r"[^A-Za-z0-9_.-]", "_", target.get("name")
+                     or "screen%d" % number)
+        tag = "%s-%dx%d" % (tag, target["width"], target["height"])
+        if tag in tags:
+            tag = "%s-%d" % (tag, number)
+        tags.append(tag)
+        os.makedirs(os.path.join(temporary, tag))
+    if not quiet:
+        print("preparing %d frame%s for %s ..." % (
+            len(entries), "" if len(entries) == 1 else "s",
+            ", ".join("%s %dx%d" % (t.get("name", "screen"), t["width"],
+                                    t["height"]) for t in targets)),
+            file=sys.stderr, flush=True)
+    frames = []
+    step = max(1, len(entries) // 10)
+    # The placed pictures are scaled once per monitor, then pasted onto every
+    # frame. A layer with no readable picture is left out rather than failing
+    # the whole animation.
+    layout = _layout_layers()
+    placed = []
+    for target in targets:
+        rows = []
+        for layer in layout:
+            try:
+                picture = Image.open(layer["source"])
+                picture.seek(0)
+                picture = picture.convert("RGBA")
+            except (OSError, ValueError):
+                continue
+            box_w = max(1, int(round(layer["width"] * target["width"])))
+            box_h = max(1, int(round(layer["height"] * target["height"])))
+            picture = picture.resize((box_w, box_h), Image.Resampling.BICUBIC)
+            rows.append((picture, (int(round(layer["x"] * target["width"])),
+                                   int(round(layer["y"] * target["height"])))))
+        placed.append(rows)
+    movie = (_MovieReader(source)
+             if entries and "movie" in entries[0] else None)
+    for number, entry in enumerate(entries):
+        image = (movie.frame(entry["movie"]) if movie is not None
+                 else open_frame(entry))
+        files = []
+        for index, (tag, target) in enumerate(zip(tags, targets)):
+            name = "%s/frame-%04d.jpg" % (tag, number)
+            destination = os.path.join(temporary, name)
+            frame = render(image, target["width"], target["height"], fit)
+            if placed[index]:
+                canvas = frame.convert("RGBA")
+                for overlay, position in placed[index]:
+                    canvas.paste(overlay, position, overlay)
+                frame = canvas.convert("RGB")
+            frame.save(destination, "JPEG", quality=88, optimize=False)
+            files.append(name)
+        if movie is None:
+            image.close()
+        frames.append({"delay": entry["delay"], "files": files})
+        if not quiet and (number + 1) % step == 0:
+            sys.stderr.write("  %d%%" % ((number + 1) * 100 // len(entries)))
+            sys.stderr.flush()
+    if movie is not None:
+        movie.close()
+    if not quiet:
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+    manifest = {"version": VERSION, "source": source, "fps": fps, "fit": fit,
+                "created": int(time.time()),
+                "targets": [{"key": t["key"], "name": t.get("name", ""),
+                             "width": t["width"], "height": t["height"]}
+                            for t in targets],
+                "frames": frames}
+    with open(os.path.join(temporary, "manifest.json"), "w",
+              encoding="utf-8") as handle:
+        json.dump(manifest, handle, indent=2)
+    shutil.rmtree(directory, ignore_errors=True)
+    os.replace(temporary, directory)
+    prune_cache(keep=directory)
+    return manifest, directory
+
+
+def prune_cache(keep):
+    try:
+        names = [os.path.join(CACHE_ROOT, name)
+                 for name in os.listdir(CACHE_ROOT)]
+    except OSError:
+        return
+    folders = [path for path in names if os.path.isdir(path)
+               and os.path.exists(os.path.join(path, "manifest.json"))]
+    folders.sort(key=lambda path: os.path.getmtime(path), reverse=True)
+    for old in folders[4:]:
+        if os.path.abspath(old) != os.path.abspath(keep):
+            shutil.rmtree(old, ignore_errors=True)
+
+
+# ── config ───────────────────────────────────────────────────────────────────
+
+def load_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_config(data):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=".wall-", dir=os.path.dirname(
+        CONFIG))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, CONFIG)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+# ── the player ───────────────────────────────────────────────────────────────
+
+def display_tag(display=None):
+    value = display or os.environ.get("DISPLAY") or "default"
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", value)
+
+
+def pidfile_for(display=None):
+    return os.path.join(RUNTIME, "vaca-wall-%s.pid" % display_tag(display))
+
+
+def read_pid(display=None):
+    try:
+        with open(pidfile_for(display), encoding="utf-8") as handle:
+            return int(handle.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
+            # The installed name is vassist-wall (the vaca- names are the
+            # symlinks other tools still use). Checking only the old spelling
+            # meant running_pid never found the player it had started: every
+            # resume forked another one and every stop missed.
+            line = handle.read()
+            return b"vaca-wall" in line or b"vassist-wall" in line
+    except OSError:
+        return False
+
+
+def running_pid(display=None):
+    pid = read_pid(display)
+    if pid and alive(pid):
+        return pid
+    return None
+
+
+def write_pidfile(display, pid):
+    path = pidfile_for(display)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("%d\n" % pid)
+
+
+def clear_pidfile(display):
+    try:
+        os.unlink(pidfile_for(display))
+    except OSError:
+        pass
+
+
+def log_path(display=None):
+    return os.path.join(CACHE_ROOT, "player-%s.log" % display_tag(display))
+
+
+def _backdrop_values(env):
+    """Every backdrop property and its value, in one query.
+
+    Read before each frame so the player can tell whether something else — the
+    desktop control, a theme, or a hand typing xfconf-query — has set the
+    wallpaper. The whole channel costs about 4 ms, which is affordable at eight
+    frames a second; one query per monitor per frame would not be.
+    """
+    if gnome_mode():
+        style = gnome_get(env, "picture-options")
+        return {"gnome": gnome_get(env, "picture-uri"),
+                "gnome:style": "5" if style == "zoom" else (style or "")}
+    done = xfconf(env, ["-l", "-v"])
+    values = {}
+    for line in (done.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("/backdrop/"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            values[parts[0]] = parts[1]
+    return values
+
+
+def _colour_chosen(targets, values):
+    """Monitors where the person picked a colour, or a fit that is not ours.
+
+    `image-style` 0 is a solid colour; anything else that is not the zoom this
+    tool paints with is a fit chosen by hand. The picture path is no guide: it
+    keeps the old value when a colour is chosen.
+    """
+    chosen = []
+    for target in targets:
+        style = values.get(style_key(target["key"]))
+        if style not in (None, "", "5"):
+            chosen.append(target["name"])
+    return chosen
+
+
+def _still_under_colour(env, targets, stills, cache_prefix=None):
+    """Put the real still back where a colour now hides one of our frames.
+
+    A colour is not drawn from the picture, so this changes nothing on screen.
+    It only stops a frozen video frame from coming back if the fit is set to
+    zoom again later, which is what made `stop` look as if it ignored the
+    colour.
+    """
+    stills = stills if isinstance(stills, dict) else {}
+    for target in targets:
+        key = target["key"]
+        if xfconf_get(env, style_key(key)) != "0":
+            continue
+        item = stills.get(key)
+        image = item.get("image") if isinstance(item, dict) else None
+        if not image or _ours(image):
+            continue
+        current = xfconf_get(env, key)
+        if not current or current == image:
+            continue
+        if cache_prefix and not current.startswith(cache_prefix):
+            continue
+        xfconf_set(env, key, image, "string")
+
+
+def _taken_over(targets, ours, now):
+    """Targets whose wallpaper is no longer the one this player painted.
+
+    `ours` holds what the player last wrote per key, and is empty until it has
+    painted once. A key that has changed, vanished, or whose style is no longer
+    the player's zoom means someone else is in charge of that monitor now. The
+    player then lets go of the desktop instead of fighting for it frame by
+    frame: whatever was set last is what the person asked for.
+    """
+    taken = []
+    for target in targets:
+        key = target["key"]
+        mine = ours.get(key)
+        if mine is None:
+            continue
+        if now.get(key) != mine:
+            taken.append(target)
+        elif now.get(style_key(key)) not in (None, "5"):
+            taken.append(target)
+    return taken
+
+
+def play(env, manifest, directory, stills, display=None):
+    """Hand xfdesktop the next frame until told to stop."""
+    frames = manifest["frames"]
+    targets = manifest["targets"]
+    if not frames or not targets:
+        raise Background("the animation has no frames")
+    stopping = {"now": False}
+    yielded = []
+
+    def stop(signum, frame):
+        stopping["now"] = True
+
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, stop)
+    try:
+        if not gnome_mode():
+            for target in targets:
+                xfconf_set(env, style_key(target["key"]), "5", "int")
+        ours = {}
+        index, due = 0, time.monotonic()
+        while not stopping["now"]:
+            entry = frames[index]
+            taken = _taken_over(targets, ours, _backdrop_values(env))
+            if taken:
+                yielded = [target["name"] for target in taken]
+                break
+            for number, target in enumerate(targets):
+                path = os.path.join(directory, entry["files"][number])
+                if paint(env, target, path):
+                    ours[target["key"]] = path
+            due += entry["delay"] / 1000.0
+            remaining = due - time.monotonic()
+            if remaining > 0:
+                # Wait for the next frame, but keep looking: a colour chosen
+                # during a long frame is noticed in a tenth of a second, not
+                # when the frame ends.
+                while remaining > 0 and not stopping["now"]:
+                    time.sleep(min(0.1, remaining))
+                    remaining = due - time.monotonic()
+                    if remaining <= 0:
+                        continue
+                    taken = _taken_over(targets, ours, _backdrop_values(env))
+                    if taken:
+                        yielded = [target["name"] for target in taken]
+                        break
+            else:
+                due = time.monotonic()
+            if yielded:
+                break
+            index = (index + 1) % len(frames)
+        say("vaca-wall: stopping on %s" % (display or os.environ.get(
+            "DISPLAY") or "this display"))
+    finally:
+        if yielded:
+            # Something else set the wallpaper while this was playing. Leave
+            # their choice alone, and stay stopped: the last thing touched is
+            # the thing that stays.
+            say("vaca-wall: letting go of %s; the desktop was changed "
+                "elsewhere" % ", ".join(yielded))
+            config = load_config()
+            if config.get("enabled"):
+                config["enabled"] = False
+                save_config(config)
+            _still_under_colour(env, targets, config.get("stills") or {},
+                                cache_prefix=directory)
+        else:
+            restore_stills(env, stills, cache_prefix=directory)
+
+
+def start_daemon(env, display, manifest, directory, stills):
+    existing = running_pid(display)
+    if existing:
+        return existing
+    if os.fork():
+        for _ in range(300):
+            pid = read_pid(display)
+            if pid and alive(pid):
+                return pid
+            time.sleep(0.1)
+        raise Background("the player did not stay up; see %s" % log_path(
+            display))
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        os.makedirs(CACHE_ROOT, exist_ok=True)
+        descriptor = os.open(log_path(display),
+                             os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull, 0)
+        os.dup2(descriptor, 1)
+        os.dup2(descriptor, 2)
+        os.close(descriptor)
+        os.close(devnull)
+        write_pidfile(display, os.getpid())
+        play(env, manifest, directory, stills, display)
+    except BaseException as error:                        # pragma: no cover
+        print("vaca-wall: %s" % error, file=sys.stderr, flush=True)
+    finally:
+        clear_pidfile(display)
+        os._exit(0)
+
+
+def stop_player(display, env, stills=None, cache_prefix=None):
+    pid = running_pid(display)
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pid = None
+        for _ in range(40):
+            if not pid or not alive(pid):
+                break
+            time.sleep(0.1)
+        if pid and alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            time.sleep(0.2)
+        clear_pidfile(display)
+    if stills:
+        restore_stills(env, stills, cache_prefix=cache_prefix)
+    return bool(pid)
+
+
+# ── verbs ────────────────────────────────────────────────────────────────────
+
+def _warn_rate(fps):
+    if fps > 12:
+        print("vaca-wall: %d fps is above the comfortable rate for this "
+              "desktop (each 1440p frame costs xfdesktop about 20 ms, and "
+              "GNOME reloads the picture per frame); 8 fps is the default."
+              % fps, file=sys.stderr)
+
+
+def apply(source, fps, fit, display=None):
+    if Image is None:
+        raise Background("python3-pil is not installed")
+    env = session_env()
+    gnome = gnome_mode()
+    display = display or env.get("DISPLAY") or (":0" if gnome else None)
+    if not display and not env.get("WAYLAND_DISPLAY"):
+        raise Background("DISPLAY is not set, so there is no desktop to paint")
+    display = display or "wayland"
+    if not 1 <= fps <= MAX_FPS:
+        raise Background("--fps must be between 1 and %d" % MAX_FPS)
+    _warn_rate(fps)
+    source = os.path.abspath(os.path.expanduser(source))
+    targets = targets_for(env)
+    previous = load_config()
+    if running_pid(display):
+        stop_player(display, env)
+    # The player that just stopped put the old wallpaper back; the stills kept
+    # from that run are the ones worth remembering, not a frame left on screen.
+    stills = capture_stills(env, targets, previous.get("stills"))
+    manifest, directory = build_cache(source, fps, fit, targets)
+    config = {"mode": "source", "source": source, "fps": fps, "fit": fit,
+              "enabled": True,
+              "display": display, "cache": os.path.basename(directory),
+              "frames": len(manifest["frames"]),
+              "monitors": [{"name": t.get("name", ""), "width": t["width"],
+                            "height": t["height"]}
+                           for t in manifest["targets"]],
+              "stills": stills, "updated": int(time.time())}
+    save_config(config)
+    pid = start_daemon(env, display, manifest, directory, stills)
+    say("animation: %s (%d frames, %d fps, %s)" % (
+        source, len(manifest["frames"]), fps, fit))
+    say("running: pid %d on %s" % (pid, display))
+    saved = [item.get("image") for item in stills.values()
+             if isinstance(item, dict) and item.get("image")]
+    if saved:
+        say("stop puts the wallpaper back to %s" % saved[0])
+    else:
+        say("stop shows the solid colour that is set")
+    return 0
+
+
+def cmd_play(args):
+    env = session_env()
+    display = env.get("DISPLAY")
+    if not display:
+        raise Background("DISPLAY is not set, so there is no desktop to paint")
+    if not 1 <= args.fps <= MAX_FPS:
+        raise Background("--fps must be between 1 and %d" % MAX_FPS)
+    _warn_rate(args.fps)
+    targets = targets_for(env)
+    stills = capture_stills(env, targets, load_config().get("stills"))
+    manifest, directory = build_cache(args.source, args.fps, args.fit, targets)
+    say("playing %s (%d frames, %d fps, %s); Ctrl-C to stop" % (
+        os.path.abspath(os.path.expanduser(args.source)),
+        len(manifest["frames"]), args.fps, args.fit))
+    try:
+        play(env, manifest, directory, stills, display)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def cmd_set(args):
+    return apply(args.source, args.fps, args.fit)
+
+
+def cmd_layout(args):
+    """Animate the theme creator's placed pictures over the theme wallpaper."""
+    if Image is None:
+        raise Background("python3-pil is not installed")
+    env = session_env()
+    display = env.get("DISPLAY")
+    if not display:
+        raise Background("DISPLAY is not set, so there is no desktop to paint")
+    if not 1 <= args.fps <= MAX_FPS:
+        raise Background("--fps must be between 1 and %d" % MAX_FPS)
+    _warn_rate(args.fps)
+    base = os.path.abspath(os.path.expanduser(args.base or theme_wallpaper()
+                                              or ""))
+    if not os.path.isfile(base):
+        raise Background("no theme wallpaper to animate over: name one with "
+                         "--base PATH")
+    layers = _layout_layers()
+    moving = [layer for layer in layers
+              if picture_motion(layer["source"]) is not None]
+    if not moving:
+        raise Background("none of the placed pictures move")
+    targets = targets_for(env)
+    if running_pid(display):
+        stop_player(display, env)
+    stills = capture_stills(env, targets, load_config().get("stills"))
+    # Stopping the layout animation should leave the theme's own wallpaper,
+    # not a still composite from an earlier Apply.
+    for item in stills.values():
+        if isinstance(item, dict):
+            item["image"] = base
+    manifest, directory = build_layout_cache(base, layers, args.fps, targets)
+    config = {"mode": "layout", "base": base, "fps": args.fps,
+              "fit": "zoom", "enabled": True, "display": display,
+              "cache": os.path.basename(directory),
+              "frames": len(manifest["frames"]),
+              "moving": len(moving), "layers": len(layers),
+              "monitors": [{"name": t.get("name", ""), "width": t["width"],
+                            "height": t["height"]}
+                           for t in manifest["targets"]],
+              "stills": stills, "updated": int(time.time())}
+    save_config(config)
+    pid = start_daemon(env, display, manifest, directory, stills)
+    say("layout animation: %d moving picture%s over %s" % (
+        len(moving), "" if len(moving) == 1 else "s",
+        os.path.basename(base)))
+    say("playing %d frames at %d fps" % (len(manifest["frames"]), args.fps))
+    say("running: pid %d on %s" % (pid, display))
+    say("stop puts the wallpaper back to %s" % base)
+    return 0
+
+
+def cmd_resume(args):
+    config = load_config()
+    force = bool(getattr(args, "force", False))
+    if not config.get("enabled") and not force:
+        return 0
+    env = session_env()
+    display = env.get("DISPLAY")
+    if not display:
+        return 0
+    if running_pid(display):
+        return 0
+    targets = targets_for(env)
+    if not force:
+        # The config still says "play", but a colour or another fit has been
+        # chosen since it was saved. That choice is the newer one, so stay off
+        # instead of painting over it at login.
+        chosen = _colour_chosen(targets, _backdrop_values(env))
+        if chosen:
+            config["enabled"] = False
+            save_config(config)
+            say("vaca-wall: %s has a colour or another fit, so the animation "
+                "stays off" % ", ".join(chosen))
+            return 0
+    if force and not config.get("enabled"):
+        config["enabled"] = True
+        save_config(config)
+    if config.get("mode") == "layout":
+        base = config.get("base") or theme_wallpaper()
+        layers = _layout_layers()
+        if not base or not os.path.isfile(base):
+            print("vaca-wall: the layout wallpaper is gone: %s" % base,
+                  file=sys.stderr)
+            return 1
+        if not any(picture_motion(layer["source"]) is not None
+                   for layer in layers):
+            print("vaca-wall: the placed pictures no longer move",
+                  file=sys.stderr)
+            return 1
+        manifest, directory = build_layout_cache(
+            base, layers, int(config.get("fps", DEFAULT_FPS)), targets,
+            quiet=True)
+        start_daemon(env, display, manifest, directory,
+                     config.get("stills") or {})
+        return 0
+    source = config.get("source")
+    if not source:
+        return 0
+    if not os.path.exists(source):
+        print("vaca-wall: the animation source is gone: %s" % source,
+              file=sys.stderr)
+        return 1
+    manifest, directory = build_cache(source, int(config.get("fps", DEFAULT_FPS)),
+                                      config.get("fit", "zoom"), targets,
+                                      quiet=True)
+    start_daemon(env, display, manifest, directory, config.get("stills") or {})
+    return 0
+
+
+def cmd_stop(args):
+    config = load_config()
+    env = session_env()
+    display = env.get("DISPLAY") or config.get("display")
+    if not display:
+        raise Background("DISPLAY is not set, so there is no player to stop")
+    stopped = stop_player(display, env)
+    stills = config.get("stills") or {}
+    restore_stills(env, stills, cache_prefix=os.path.join(
+        CACHE_ROOT, config.get("cache", "")) if config.get("cache") else None)
+    config["enabled"] = False
+    save_config(config)
+    if args.quiet:
+        return 0
+    if stopped:
+        say("stopped on %s" % display)
+    else:
+        say("no animation was running on %s" % display)
+    images = [item.get("image") for item in stills.values()
+              if isinstance(item, dict) and item.get("image")]
+    if images:
+        say("wallpaper: %s" % images[0])
+    else:
+        say("wallpaper: the solid colour that is set")
+    return 0
+
+
+def cmd_status(args):
+    config = load_config()
+    env = session_env()
+    display = env.get("DISPLAY") or config.get("display") or "?"
+    pid = running_pid(display)
+    if config.get("mode") == "layout":
+        say("layout animation: %s" % config.get("base", "?"))
+        say("pictures: %s moving of %s placed" % (
+            config.get("moving", "?"), config.get("layers", "?")))
+        say("rate: %s fps, %s frames%s" % (
+            config.get("fps", "?"), config.get("frames", "?"),
+            "" if config.get("enabled", True)
+            else " (stopped; will not resume)"))
+        say("running: %s" % ("yes, pid %d on %s" % (pid, display) if pid
+                             else "no"))
+        images = [item.get("image")
+                  for item in (config.get("stills") or {}).values()
+                  if isinstance(item, dict) and item.get("image")]
+        if images:
+            say("still: %s" % images[0])
+        return 0
+    if not config.get("source"):
+        say("no animation chosen on %s; the still wallpaper is unchanged"
+            % display)
+        return 0
+    say("animation: %s" % config["source"])
+    say("rate: %s fps, %s fit, %s frames%s" % (
+        config.get("fps", "?"), config.get("fit", "?"),
+        config.get("frames", "?"),
+        "" if config.get("enabled", True) else " (stopped; will not resume)"))
+    say("running: %s" % ("yes, pid %d on %s" % (pid, display) if pid
+                         else "no"))
+    monitors = config.get("monitors") or []
+    if monitors:
+        say("monitors: %s" % ", ".join("%s %dx%d" % (
+            item.get("name", "screen"), item["width"], item["height"])
+            for item in monitors))
+    images = [item.get("image") for item in (config.get("stills") or {}).values()
+              if isinstance(item, dict) and item.get("image")]
+    if images:
+        say("still: %s" % images[0])
+    return 0
+
+
+def choose():
+    # GTK is only the picker; the verbs must work without it, and importing it
+    # in a bare ssh shell prints a locale warning onto commands that never draw.
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+    except (ImportError, ValueError):                     # pragma: no cover
+        print("vaca-wall: no GTK here; name a source: vaca-wall set PATH",
+              file=sys.stderr)
+        return 2
+    if not os.environ.get("DISPLAY"):
+        print("vaca-wall: DISPLAY is not set; name a source: vaca-wall set "
+              "PATH", file=sys.stderr)
+        return 2
+    dialog = Gtk.FileChooserDialog(title="Animated background",
+                                   action=Gtk.FileChooserAction.OPEN)
+    dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL,
+                       "Use this", Gtk.ResponseType.ACCEPT)
+    pattern = Gtk.FileFilter()
+    pattern.set_name("Animations and movies (GIF, WebP, APNG, MP4, WebM)")
+    for suffix in ("*.gif", "*.webp", "*.png", "*.apng") + \
+            tuple("*" + suffix for suffix in sorted(MOVIE_EXTS)):
+        pattern.add_pattern(suffix)
+    dialog.add_filter(pattern)
+    everything = Gtk.FileFilter()
+    everything.set_name("All files")
+    everything.add_pattern("*")
+    dialog.add_filter(everything)
+    try:
+        response = dialog.run()
+        path = dialog.get_filename()
+    finally:
+        dialog.destroy()
+    if response != Gtk.ResponseType.ACCEPT or not path:
+        return 0
+    return apply(path, DEFAULT_FPS, "zoom")
+
+
+# ── selftest ─────────────────────────────────────────────────────────────────
+
+def _write_test_movie(path, colours, size=(64, 36), fps=12):
+    """A tiny movie for the selftest, or False when nothing here can encode."""
+    try:
+        import cv2
+        import numpy
+    except ImportError:
+        return False
+    cv2.setNumThreads(0)
+    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
+    if not writer.isOpened():
+        writer.release()
+        return False
+    try:
+        for colour in colours:
+            picture = Image.new("RGB", size, colour)
+            writer.write(numpy.array(picture)[:, :, ::-1])
+    finally:
+        writer.release()
+    return os.path.exists(path) and os.path.getsize(path) > 0
+
+
+def selftest():
+    global CONFIG, CACHE_ROOT
+    bad = 0
+
+    def check(condition, label):
+        nonlocal bad
+        if condition:
+            print("  ok   %s" % label)
+        else:
+            print("  FAIL %s" % label, file=sys.stderr)
+            bad += 1
+
+    if Image is None:
+        print("  FAIL python3-pil is missing", file=sys.stderr)
+        return 1
+    scratch = tempfile.mkdtemp(prefix="vaca-wall-selftest-")
+    old_config, old_cache = CONFIG, CACHE_ROOT
+    old_backend = os.environ.get("VASSIST_WALL_BACKEND")
+    os.environ["VASSIST_WALL_BACKEND"] = "xfce"
+    CONFIG = os.path.join(scratch, "config", "wall.json")
+    CACHE_ROOT = os.path.join(scratch, "cache")
+    try:
+        colours = [(200, 40, 40), (40, 200, 40), (40, 40, 200)]
+        frames = [Image.new("RGB", (96, 54), colour) for colour in colours]
+        animation = os.path.join(scratch, "test.gif")
+        frames[0].save(animation, save_all=True, append_images=frames[1:],
+                       duration=200, loop=0)
+        still = os.path.join(scratch, "still.png")
+        frames[0].save(still)
+
+        targets = [{"key": "/backdrop/screen0/monitorTest/workspace0/"
+                           "last-image", "name": "Test", "width": 64,
+                    "height": 40}]
+        motion = picture_motion(animation)
+        check(motion is not None and motion.get("kind") == "image",
+              "an animated placed picture is recognised")
+        layout_manifest, layout_dir = build_layout_cache(
+            still, [{"source": animation, "x": 0.1, "y": 0.1,
+                     "width": 0.5, "height": 0.5}], 8, targets, quiet=True)
+        check(len(layout_manifest["frames"]) >= 3,
+              "a placed animation becomes several desktop frames")
+        with Image.open(os.path.join(layout_dir,
+                                     layout_manifest["frames"][0]["files"][0])) as one, \
+             Image.open(os.path.join(layout_dir,
+                                     layout_manifest["frames"][2]["files"][0])) as later:
+            check(one.getpixel((32, 20)) != later.getpixel((32, 20)),
+                  "the placed picture changes between frames")
+        manifest, directory = build_cache(animation, 8, "zoom", targets,
+                                          quiet=True)
+        check(len(manifest["frames"]) == 3, "an animated GIF becomes three "
+                                            "frames")
+        check(all(os.path.exists(os.path.join(directory, path))
+                  for frame in manifest["frames"] for path in frame["files"]),
+              "every frame is written to the cache")
+        check(os.path.getsize(os.path.join(directory,
+                                           manifest["frames"][0]["files"][0]))
+              > 300, "a cached frame is a real JPEG")
+        with Image.open(os.path.join(directory,
+                                     manifest["frames"][0]["files"][0])) as one:
+            check(one.size == (64, 40), "the frame is cut to the monitor size")
+        check(all(frame["delay"] == 200 for frame in manifest["frames"]),
+              "the GIF's own frame timing is kept")
+
+        wide = [{"key": "/backdrop/screen0/monitorWide/workspace0/last-image",
+                 "name": "Wide", "width": 40, "height": 60}]
+        stretched, stretched_dir = build_cache(animation, 8, "stretch", wide,
+                                               quiet=True)
+        with Image.open(os.path.join(stretched_dir,
+                                     stretched["frames"][0]["files"][0])) as one:
+            check(one.size == (40, 60), "stretch fills the monitor exactly")
+
+        fitted, fitted_dir = build_cache(animation, 8, "fit", wide, quiet=True)
+        with Image.open(os.path.join(fitted_dir,
+                                     fitted["frames"][0]["files"][0])) as one:
+            check(one.size == (40, 60), "fit pads a smaller picture to size")
+
+        try:
+            build_cache(still, 8, "zoom", targets, quiet=True)
+            check(False, "a still image is refused")
+        except Background as error:
+            check("not animated" in str(error), "a still image is refused")
+
+        many = [Image.new("RGB", (32, 18), (number * 10, 0, 0))
+                for number in range(10)]
+        many[0].save(os.path.join(scratch, "many.gif"), save_all=True,
+                     append_images=many[1:], duration=100, loop=0)
+        tight, _ = build_cache(os.path.join(scratch, "many.gif"), 8, "zoom",
+                               targets, max_frames=4, quiet=True)
+        check(len(tight["frames"]) <= 4, "a long animation is sampled down")
+        check(abs(sum(frame["delay"] for frame in tight["frames"]) - 1000)
+              <= 250, "sampling keeps the animation about as long")
+
+        movie = os.path.join(scratch, "test-movie.mp4")
+        more = [((number * 45) % 255, 30, 60) for number in range(12)]
+        if _write_test_movie(movie, more):
+            motion = picture_motion(movie)
+            check(motion is not None and motion.get("kind") == "video",
+                  "a movie is recognised as a moving picture")
+            moving = timeline(movie, 8, max_frames=8)
+            check(2 <= len(moving) <= 8 and moving[0].get("movie") == 0,
+                  "a movie becomes timed frames, not an error")
+            movie_manifest, movie_dir = build_cache(movie, 8, "zoom",
+                                                    targets, max_frames=8,
+                                                    quiet=True)
+            check(len(movie_manifest["frames"]) >= 2,
+                  "a movie is decoded into desktop frames")
+            check(all(os.path.exists(os.path.join(movie_dir, path))
+                      for frame in movie_manifest["frames"]
+                      for path in frame["files"]),
+                  "a movie's frames are written to the cache")
+            with Image.open(os.path.join(
+                    movie_dir, movie_manifest["frames"][0]["files"][0])) as one:
+                check(one.size == (64, 40),
+                      "a movie frame is cut to the monitor size")
+        else:
+            print("  skip  movies: this box's OpenCV cannot encode a test clip")
+        with open(__file__, encoding="utf-8") as handle:
+            written = handle.read()
+        chooser = written.split("def choose():", 1)[-1].split(
+            "def selftest", 1)[0]
+        check("sorted(MOVIE_EXTS)" in chooser,
+              "the picker offers movies beside GIF and WebP")
+
+        # ── solid colour, and a frame of ours left on screen ───────────────
+        wanted = {}
+        real = os.path.join(scratch, "chosen.png")
+        frames[0].save(real)
+        cached = os.path.join(CACHE_ROOT, "abc", "frame-0001.jpg")
+        os.makedirs(os.path.dirname(cached), exist_ok=True)
+        frames[0].save(cached)
+
+        def fake_get(_env, name):
+            return wanted.get(name)
+
+        def fake_set(_env, name, value, kind=None):
+            wanted[name] = str(value)
+            return True
+
+        old_get, old_set = xfconf_get, xfconf_set
+        globals()["xfconf_get"], globals()["xfconf_set"] = fake_get, fake_set
+        try:
+            key = targets[0]["key"]
+            style = style_key(key)
+            here = os.path.join(CACHE_ROOT, "abc")
+            wanted = {key: cached, style: "5"}
+            got = capture_stills({}, targets)
+            check(got[key]["image"] is None,
+                  "a frame of ours is not kept as the still")
+            got = capture_stills({}, targets,
+                                 {key: {"image": real, "style": "5"}})
+            check(got[key]["image"] == real,
+                  "the still from the run before is kept instead")
+            wanted = {key: cached, style: "0"}
+            restore_stills({}, {key: {"image": real, "style": "5"}},
+                           cache_prefix=here)
+            check(wanted[style] == "0" and wanted[key] == cached,
+                  "stop leaves a chosen solid colour alone")
+            wanted = {key: cached, style: "5"}
+            restore_stills({}, {key: {"image": None, "style": "5"}},
+                           cache_prefix=here)
+            check(wanted[style] == "0",
+                  "stop shows the colour when there is no still")
+            wanted = {key: cached, style: "5"}
+            restore_stills({}, {key: {"image": real, "style": "5"}},
+                           cache_prefix=here)
+            check(wanted[key] == real and wanted[style] == "5",
+                  "an untouched still is put back")
+            wanted = {key: cached, style: "0"}
+            check(_colour_chosen(targets, wanted) == ["Test"],
+                  "a solid colour is seen as chosen")
+            check(_colour_chosen(targets, {key: cached, style: "5"}) == [],
+                  "our own zoom is not a choice")
+            wanted = {key: cached, style: "0"}
+            _still_under_colour({}, targets, {key: {"image": real, "style": "5"}},
+                                cache_prefix=here)
+            check(wanted[key] == real,
+                  "the real still goes back under a colour")
+            wanted = {key: cached, style: "5"}
+            _still_under_colour({}, targets, {key: {"image": real, "style": "5"}},
+                                cache_prefix=here)
+            check(wanted[key] == cached, "a zoom frame is left alone")
+        finally:
+            globals()["xfconf_get"], globals()["xfconf_set"] = old_get, old_set
+
+        with open(__file__, encoding="utf-8") as handle:
+            source_text = handle.read()
+        check('resumer.add_argument("--force"' in source_text,
+              "resume has a --force for the panel's start button")
+
+        save_config({"source": "/tmp/x.gif", "fps": 8, "enabled": True})
+        loaded = load_config()
+        check(loaded.get("source") == "/tmp/x.gif" and loaded.get("fps") == 8,
+              "the choice survives a save and a load")
+
+        check(parse_monitors("Monitors: 1\n 0: +*DP-2 "
+                             "2560/697x1440/392+0+0  DP-2") ==
+              [{"name": "DP-2", "width": 2560, "height": 1440, "x": 0,
+                "y": 0}], "xrandr's monitor line gives a name and a size")
+        check(parse_monitors("Monitors: 1\n 0: +Virtual-1 "
+                             "1280/325x800/203+0+0  Virtual-1")[0]["name"] ==
+              "Virtual-1", "the virtual seat's monitor is read too")
+        # GNOME (Wayland) backend: one screen-sized target; gsettings keys
+        bin_dir = os.path.join(scratch, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        fake = os.path.join(bin_dir, "gsettings")
+        with open(fake, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n"
+                         "store=\"$FAKE_GSETTINGS_STORE\"\n"
+                         "[ -f \"$store\" ] || : > \"$store\"\n"
+                         "case \"$1\" in\n"
+                         "  get) v=$(grep \"^$3=\" \"$store\" | tail -1 | cut -d= -f2-);"
+                         " printf \"'%s'\\n\" \"$v\" ;;\n"
+                         "  set) grep -v \"^$3=\" \"$store\" > \"$store.tmp\";"
+                         " printf '%s=%s\\n' \"$3\" \"$4\" >> \"$store.tmp\";"
+                         " mv \"$store.tmp\" \"$store\" ;;\n"
+                         "esac\n")
+        os.chmod(fake, 0o755)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = bin_dir + ":" + old_path
+        os.environ["FAKE_GSETTINGS_STORE"] = os.path.join(scratch, "gsettings.store")
+        os.environ["VASSIST_WALL_BACKEND"] = "gnome"
+        try:
+            env = os.environ.copy()
+            check(gnome_mode(), "VASSIST_WALL_BACKEND=gnome selects GNOME")
+            check(style_key("gnome") == "gnome:style",
+                  "the GNOME target has its own style key")
+            check(file_uri("/tmp/a b.jpg") == "file:///tmp/a%20b.jpg",
+                  "a wallpaper path becomes a file URI")
+            check(gnome_set(env, "picture-options", "zoom"),
+                  "gnome_set writes a key")
+            check(gnome_get(env, "picture-options") == "zoom",
+                  "gnome_get reads the key back")
+            check(paint(env, {"key": "gnome"}, "/tmp/frame 1.jpg"),
+                  "paint writes the GNOME picture-uri")
+            check(gnome_get(env, "picture-uri") ==
+                  "file:///tmp/frame%201.jpg",
+                  "picture-uri and picture-uri-dark are a file URI")
+            check(gnome_get(env, "picture-uri-dark") ==
+                  "file:///tmp/frame%201.jpg", "the dark wallpaper is set too")
+            stills = capture_stills(env, [{"key": "gnome"}], {})
+            check(isinstance(stills.get("gnome"), dict) and
+                  stills["gnome"].get("style") == "zoom",
+                  "capture_stills reads the GNOME still")
+            restore_stills(env, {"gnome": {"image": "file:///wall.jpg",
+                                           "style": "scaled"}})
+            check(gnome_get(env, "picture-uri") == "file:///wall.jpg" and
+                  gnome_get(env, "picture-options") == "scaled",
+                  "restore puts the old GNOME wallpaper back")
+            check(_backdrop_values(env)["gnome:style"] == "scaled",
+                  "backdrop values follow the GNOME fit")
+        finally:
+            os.environ["PATH"] = old_path
+            os.environ["VASSIST_WALL_BACKEND"] = "xfce"
+    finally:
+        CONFIG, CACHE_ROOT = old_config, old_cache
+        if old_backend is None:
+            os.environ.pop("VASSIST_WALL_BACKEND", None)
+        else:
+            os.environ["VASSIST_WALL_BACKEND"] = old_backend
+        shutil.rmtree(scratch, ignore_errors=True)
+    if bad:
+        print("vaca-wall selftest: failures above", file=sys.stderr)
+        return 1
+    print("vaca-wall selftest: ok")
+    return 0
+
+
+# ── entry ────────────────────────────────────────────────────────────────────
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="vaca-wall",
+        description="An animated desktop background for the VACA desktop.")
+    sub = parser.add_subparsers(dest="verb")
+
+    setter = sub.add_parser("set", help="remember an animation and start it")
+    setter.add_argument("source")
+    setter.add_argument("--fps", type=int, default=DEFAULT_FPS)
+    setter.add_argument("--fit", choices=("zoom", "stretch", "fit"),
+                        default="zoom")
+    setter.set_defaults(func=cmd_set)
+
+    layout = sub.add_parser("layout", help="animate the placed pictures")
+    layout.add_argument("--base", help="the theme wallpaper to sit on")
+    layout.add_argument("--fps", type=int, default=DEFAULT_FPS)
+    layout.set_defaults(func=cmd_layout)
+
+    player = sub.add_parser("play", help="play in this terminal")
+    player.add_argument("source")
+    player.add_argument("--fps", type=int, default=DEFAULT_FPS)
+    player.add_argument("--fit", choices=("zoom", "stretch", "fit"),
+                        default="zoom")
+    player.set_defaults(func=cmd_play)
+
+    resumer = sub.add_parser("resume", help="start the remembered animation")
+    resumer.add_argument("--force", action="store_true",
+                         help="start even if a colour was chosen since")
+    resumer.set_defaults(func=cmd_resume)
+    stopper = sub.add_parser("stop", help="stop and restore the still")
+    stopper.add_argument("--quiet", action="store_true")
+    stopper.set_defaults(func=cmd_stop)
+    sub.add_parser("status", help="what is playing").set_defaults(
+        func=cmd_status)
+    sub.add_parser("selftest", help="checks with no screen").set_defaults(
+        func=lambda _args: selftest())
+
+    args = parser.parse_args(argv)
+    if not getattr(args, "verb", None):
+        try:
+            return choose()
+        except Background as error:
+            print("vaca-wall: %s" % error, file=sys.stderr)
+            return 2
+    try:
+        return args.func(args) or 0
+    except Background as error:
+        print("vaca-wall: %s" % error, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

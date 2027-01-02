@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VACA display 2K
+Comment=Use the 2560x1440 desktop mode on the virtual display
+Exec=/usr/local/bin/vassist-display-2k
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+NotShowIn=GNOME;

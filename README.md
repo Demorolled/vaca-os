@@ -2,8 +2,14 @@
 
 Vaca OS is a Linux desktop with the Vaca tools built in: Vaca Chat (with the
 local LLM), Vaca Dictation, Vaca Passwords, Vaca Control Panel, Vaca Repair,
-the Vaca mini apps, and the Vaca desktop look. Base: Ubuntu 26.04 (resolute),
-kernel 7.3.3-vaca1, XFCE and LightDM.
+the Vaca mini apps, and the Vaca desktop look. Base: Ubuntu 26.10 (stonking,
+upgraded from 26.04 on 2027-01-01), kernel 7.3.3-vaca1, XFCE and LightDM.
+
+GNOME 51 is installed beside XFCE: the login screen lists "Vaca OS GNOME
+(Desktop / Game / Work)" (Wayland) next to the XFCE doors. XFCE stays the
+default because app recipes, x11vnc and xdotool need X11. See
+`docs/GNOME-51.md`. Installer v0.11 (and the 2027-01-01 rootfs) include
+GNOME 51 and the Vaca GNOME changes; installer v0.10 and older do not.
 
 The installer copies the page order of the Ubuntu desktop installer:
 
@@ -23,7 +29,7 @@ The installer copies the page order of the Ubuntu desktop installer:
 
 ## Downloads (Hugging Face)
 
-- OS files (rootfs 8.8 GB, home template 41 MB, Windows apps 1.3 GB):
+- OS files (rootfs 9.1 GB, home template 41 MB, Windows apps 1.3 GB):
   https://huggingface.co/datasets/StevenWoods/vaca-os
 - LLM (chat model 4.4 GB, next11 LoRA adapter, draft model, vision model):
   https://huggingface.co/StevenWoods/vaca-llm
@@ -121,6 +127,11 @@ Installer v0.10 downloads the 2026-12-31 OS archives and the next11 LoRA
 adapter (live on Vaca OS). The archives add the App Function Bible, the
 list and file tools, the Vaca Chat fixes and the server stream option.
 
+Installer v0.11 downloads the 2027-01-01 OS archives. The base is Ubuntu
+26.10 with GNOME 51 installed (XFCE stays the default session; GNOME is a
+choice at login: "Vaca OS GNOME (Desktop / Game / Work)"). The archives
+also have the "Ask this machine" Close button.
+
 Installer v0.5 adds Docker Engine and Whaler to the app list (both on by
 default) and teaches the first boot script `docker` and `flatpak` items.
 
@@ -179,7 +190,7 @@ with `tools/make-vaca-update`. See `docs/UPDATER.md` for the details.
 ## Files
 
 - `vaca-os-installer` — the installer (Python 3; GTK3 window and CLI).
-- Vaca tools in the 2026-12-31 rootfs:
+- Vaca tools in the 2027-01-01 rootfs:
   - `vaca-bible` (alias `vaca-functions`) — the App Function Bible: every
     installed app and app function in one library, a table of contents with
     line numbers (`vaca-bible toc`) and `vaca-bible route WORDS` to find the
@@ -196,8 +207,9 @@ with `tools/make-vaca-update`. See `docs/UPDATER.md` for the details.
     handles `open X and make a .txt file` in one request.
   - Verb tables in `/usr/share/vassist/apps/vaca-list/verbs.json` and
     `vaca-file/verbs.json` (61 functions in 14 tables with the new tools).
-- `tools/export-vaca-os-20261231.sh` — makes the rootfs, home and Windows-app
+- `tools/export-vaca-os-20270101.sh` — makes the rootfs, home and Windows-app
   archives from a running Vaca OS, for upload to Hugging Face.
+- `tools/export-vaca-os-20261231.sh` — the older 2026-12-31 export script.
 - `tools/export-vaca-os-20261225.sh` — the older 2026-12-25 export script.
 - `tools/export-vaca-os-20261222.sh` — the older 2026-12-22 export script.
 - `vaca-updater` — the signed system updater (GitHub Releases; check,
@@ -207,10 +219,29 @@ with `tools/make-vaca-update`. See `docs/UPDATER.md` for the details.
 - `docs/UPDATER.md` — how the updater works and how to make a release.
 - `docs/APPS.md` — app list and the bare-metal / server split.
 - `docs/APP-LIST.md` — complete list of all apps added to Vaca OS.
-- `apps/` — source of the 28 corrected Vaca mini apps (GTK3, Python 3).
+- `apps/` — source of the 28 corrected Vaca mini apps (GTK3, Python 3), and
+  `apps/vassist-intent` — source of the "Ask this machine" window (now with
+  a **Close** button).
   The copy on the box is at `~/.local/share/vaca-apps/<id>/<id>.py`.
   Launchers for them live in `~/Desktop/stuff`; fixed 2026-12-22
   (dead and duplicate launchers removed).
+
+## Changes (2027-01-01)
+
+- **OS archives 2027-01-01**: new rootfs and home template saved from the
+  running Vaca OS. The older 2026-12-31 archives stay on Hugging Face for
+  older installer copies; new installs use the 2027-01-01 files.
+- **Ubuntu 26.10 and GNOME 51**: the box base is now Ubuntu 26.10 (GNOME 51
+  is installed). The Vaca GNOME changes are in the rootfs: the `vaca-session`
+  GNOME door, `vaca-gnome-setup`, the `vaca-session-page`, `vaca-wall`,
+  `vaca-theme` and `vassist-phone` updates, the wayland session files
+  `/usr/share/wayland-sessions/vaca-gnome-{desktop,game,work}.desktop`, the
+  "Vaca Apps" launcher and the `NotShowIn=GNOME;` autostart lines. XFCE stays
+  the default login session; GNOME is a choice at the login screen. See
+  `docs/GNOME-51.md`.
+- **Ask this machine Close button**: the window had no title bar and could
+  only be closed with Esc. It now has a **Close** button in its top row.
+- **Installer v0.11**: downloads the 2027-01-01 archives.
 
 ## Changes (2026-12-31)
 

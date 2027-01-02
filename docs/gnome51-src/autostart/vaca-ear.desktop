@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vaca ear
+Comment=Listen for the name and wake the assistant
+Exec=env VASSIST_EAR_DEVICE=alsa_input.pci-0000_10_00.4.analog-stereo /usr/local/bin/vassist-ear
+Terminal=false
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

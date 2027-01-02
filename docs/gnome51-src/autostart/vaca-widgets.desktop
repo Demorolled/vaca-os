@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=VACA widgets
+Comment=Draw the desktop widgets
+Exec=/usr/local/bin/vassist-widgets --host
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

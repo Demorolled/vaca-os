@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""vaca-session-page — session page: close session, restart, suspend, shut down.
+
+    vaca-session-page              open the page (panel button before Applications)
+    vaca-session-page --selftest   check the action table, no window
+
+The page uses the same glass look as the Applications page. One click on a
+tile asks for a yes, then runs the session command for this desktop:
+`xfce4-session-logout` on XFCE, and `gnome-session-quit` / `systemctl` when
+the session is GNOME. A second click on the panel button closes the page.
+
+Set VACA_SESSION_PAGE_DRY=1 to write the command to a file instead of
+running it (used to test the page without closing the session).
+"""
+import os
+import subprocess
+import sys
+import tempfile
+
+LOGOUT = "xfce4-session-logout"
+GNOME_ACTIONS = (
+    {"key": "close", "title": "Close session", "icon": "system-log-out",
+     "ask": "Close the session now? Save your work first.",
+     "cmd": ["gnome-session-quit", "--logout", "--no-prompt"]},
+    {"key": "restart", "title": "Restart", "icon": "system-reboot",
+     "ask": "Restart the computer now?",
+     "cmd": ["systemctl", "reboot"]},
+    {"key": "suspend", "title": "Suspend", "icon": "system-suspend",
+     "ask": "Suspend the computer now?",
+     "cmd": ["systemctl", "suspend"]},
+    {"key": "shutdown", "title": "Shut down", "icon": "system-shutdown",
+     "ask": "Shut down the computer now?",
+     "cmd": ["systemctl", "poweroff"]},
+)
+ACTIONS = (
+    {"key": "close", "title": "Close session", "icon": "system-log-out",
+     "ask": "Close the session now? Save your work first.",
+     "cmd": [LOGOUT, "--logout"]},
+    {"key": "restart", "title": "Restart", "icon": "system-reboot",
+     "ask": "Restart the computer now?",
+     "cmd": [LOGOUT, "--reboot"]},
+    {"key": "suspend", "title": "Suspend", "icon": "system-suspend",
+     "ask": "Suspend the computer now?",
+     "cmd": [LOGOUT, "--suspend"]},
+    {"key": "shutdown", "title": "Shut down", "icon": "system-shutdown",
+     "ask": "Shut down the computer now?",
+     "cmd": [LOGOUT, "--halt"]},
+)
+
+
+def is_gnome():
+    """True in a GNOME session (Wayland), by the desktop name or the flag file."""
+    desk = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    if "GNOME" in desk:
+        return True
+    return os.path.exists(os.path.expanduser("~/.local/state/vaca/gnome-session"))
+
+
+def actions_for(gnome=None):
+    if gnome is None:
+        gnome = is_gnome()
+    return GNOME_ACTIONS if gnome else ACTIONS
+DRY_LOG = "/tmp/session-page-dry.log"
+
+
+def action_by_key(key, gnome=None):
+    for action in actions_for(gnome):
+        if action["key"] == key:
+            return action
+    return None
+
+
+def run_action(action):
+    """Start the action command. Returns a message, or None on success."""
+    if os.environ.get("VACA_SESSION_PAGE_DRY") == "1":
+        try:
+            with open(DRY_LOG, "a", encoding="utf-8") as handle:
+                handle.write(" ".join(action["cmd"]) + "\n")
+        except OSError as error:
+            return str(error)
+        print("dry run: %s" % " ".join(action["cmd"]), file=sys.stderr)
+        return None
+    try:
+        subprocess.Popen(
+            action["cmd"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True)
+    except OSError as error:
+        return str(error)
+    return None
+
+
+CSS = b"""
+window.session-page {
+  background-color: rgba(0, 0, 0, 0);
+  background-image: none;
+  box-shadow: none;
+  color: #0a2a44;
+}
+.session-header {
+  background-color: rgba(247, 252, 255, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 14px;
+  padding: 10px 14px;
+  margin: 14px 16px 0 16px;
+}
+.session-title {
+  font-size: 20px;
+  font-weight: bold;
+  color: #0a2a44;
+}
+.session-hint {
+  color: #3b5a73;
+  font-size: 11px;
+}
+.session-tile {
+  border-radius: 14px;
+  padding: 12px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background-color: rgba(247, 252, 255, 0.62);
+}
+.session-tile:hover {
+  background-color: rgba(255, 255, 255, 0.88);
+}
+.session-tile:active {
+  background-color: rgba(10, 132, 255, 0.22);
+}
+.session-label {
+  color: #0a2a44;
+  font-size: 11pt;
+  font-weight: bold;
+}
+"""
+
+
+def selftest():
+    checks = []
+
+    def ok(cond, text):
+        checks.append((bool(cond), text))
+        print("%s  %s" % ("ok  " if cond else "FAIL", text))
+
+    keys = [a["key"] for a in ACTIONS]
+    ok(keys == ["close", "restart", "suspend", "shutdown"],
+       "four actions: close, restart, suspend, shut down")
+    ok(action_by_key("close", False)["cmd"] == [LOGOUT, "--logout"],
+       "close session runs xfce4-session-logout --logout")
+    ok(action_by_key("restart", False)["cmd"] == [LOGOUT, "--reboot"],
+       "restart runs xfce4-session-logout --reboot")
+    ok(action_by_key("suspend", False)["cmd"] == [LOGOUT, "--suspend"],
+       "suspend runs xfce4-session-logout --suspend")
+    ok(action_by_key("shutdown", False)["cmd"] == [LOGOUT, "--halt"],
+       "shut down runs xfce4-session-logout --halt")
+    ok(action_by_key("missing", False) is None, "an unknown key gives None")
+    for action in ACTIONS:
+        ok(bool(action["title"] and action["icon"] and action["ask"]),
+           "%s has a title, icon and question" % action["key"])
+    # GNOME session (Wayland): gnome-session-quit / systemctl, not xfce4-session-logout
+    ok([a["key"] for a in actions_for(True)] ==
+       ["close", "restart", "suspend", "shutdown"],
+       "GNOME has the same four actions")
+    ok(action_by_key("close", True)["cmd"] ==
+       ["gnome-session-quit", "--logout", "--no-prompt"],
+       "GNOME close runs gnome-session-quit --logout --no-prompt")
+    ok(action_by_key("restart", True)["cmd"] == ["systemctl", "reboot"],
+       "GNOME restart runs systemctl reboot")
+    ok(action_by_key("suspend", True)["cmd"] == ["systemctl", "suspend"],
+       "GNOME suspend runs systemctl suspend")
+    ok(action_by_key("shutdown", True)["cmd"] == ["systemctl", "poweroff"],
+       "GNOME shut down runs systemctl poweroff")
+    ok(actions_for(False) is ACTIONS, "XFCE keeps the xfce4-session-logout table")
+    global DRY_LOG
+    old_log = DRY_LOG
+    tmp = tempfile.mkdtemp(prefix="vaca-session-page-")
+    DRY_LOG = os.path.join(tmp, "dry.log")
+    os.environ["VACA_SESSION_PAGE_DRY"] = "1"
+    try:
+        ok(run_action(action_by_key("restart", False)) is None,
+           "dry run reports success")
+        with open(DRY_LOG, encoding="utf-8") as handle:
+            written = handle.read().strip()
+        ok(written == LOGOUT + " --reboot",
+           "dry run writes the command instead of running it")
+        os.unlink(DRY_LOG)
+        os.rmdir(tmp)
+        os.environ.pop("VACA_SESSION_PAGE_DRY", None)
+    finally:
+        DRY_LOG = old_log
+    bad = [text for passed, text in checks if not passed]
+    print("\n%d checks, %d failed" % (len(checks), len(bad)))
+    return 1 if bad else 0
+
+
+def run_gui():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, Gtk
+
+    class SessionPage(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="os.vaca.sessionpage")
+            self.win = None
+            self.theme = None
+
+        def do_startup(self):
+            Gtk.Application.do_startup(self)
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+        def do_activate(self):
+            # A second click on the panel button closes the page.
+            if self.win is not None and self.win.get_visible():
+                self.win.close()
+                return
+            self.show_page()
+
+        def show_page(self):
+            self.theme = Gtk.IconTheme.get_default()
+
+            win = Gtk.Window(application=self)
+            win.set_title("Session")
+            win.set_decorated(False)
+            screen = win.get_screen()
+            visual = screen.get_rgba_visual()
+            if visual is not None:
+                win.set_visual(visual)
+            win.get_style_context().add_class("session-page")
+            win.set_skip_taskbar_hint(True)
+            win.set_skip_pager_hint(True)
+            win.set_default_size(620, 220)
+            win.connect("key-press-event", self.on_key)
+            win.connect("destroy", self.on_destroy)
+            self.win = win
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            win.add(outer)
+
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            header.get_style_context().add_class("session-header")
+            outer.pack_start(header, False, False, 0)
+
+            title = Gtk.Label(label="Session")
+            title.get_style_context().add_class("session-title")
+            title.set_xalign(0.0)
+            header.pack_start(title, False, False, 0)
+
+            close_btn = Gtk.Button.new_from_icon_name(
+                "window-close", Gtk.IconSize.LARGE_TOOLBAR)
+            close_btn.set_relief(Gtk.ReliefStyle.NONE)
+            close_btn.set_tooltip_text("Close")
+            close_btn.set_valign(Gtk.Align.CENTER)
+            close_btn.connect("clicked", lambda *_: win.close())
+            header.pack_end(close_btn, False, False, 0)
+
+            hint = Gtk.Label(label="Click an action. Esc closes this page.")
+            hint.get_style_context().add_class("session-hint")
+            hint.set_margin_start(14)
+            hint.set_valign(Gtk.Align.CENTER)
+            header.pack_start(hint, False, False, 0)
+            header.reorder_child(close_btn, -1)
+
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+            row.set_halign(Gtk.Align.CENTER)
+            row.set_valign(Gtk.Align.CENTER)
+            row.set_margin_top(16)
+            row.set_margin_bottom(20)
+            outer.pack_start(row, True, True, 0)
+
+            for action in actions_for():
+                tile = Gtk.EventBox()
+                tile.get_style_context().add_class("session-tile")
+                tile.set_size_request(150, 124)
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+                box.set_halign(Gtk.Align.CENTER)
+                box.set_valign(Gtk.Align.CENTER)
+                image = Gtk.Image()
+                try:
+                    pixbuf = self.theme.load_icon(
+                        action["icon"], 44, Gtk.IconLookupFlags.FORCE_SIZE)
+                    image.set_from_pixbuf(pixbuf)
+                except Exception:
+                    image.set_from_icon_name(
+                        "application-exit", Gtk.IconSize.DIALOG)
+                box.pack_start(image, False, False, 0)
+                label = Gtk.Label(label=action["title"])
+                label.get_style_context().add_class("session-label")
+                label.set_justify(Gtk.Justification.CENTER)
+                box.pack_start(label, False, False, 0)
+                tile.add(box)
+                tile.set_tooltip_text(action["ask"])
+                tile.connect("button-release-event", self.on_tile_click, action)
+                row.pack_start(tile, False, False, 0)
+            row.show_all()
+
+            win.show_all()
+            win.set_keep_above(True)
+            width, height = win.get_size()
+            display = win.get_display()
+            # Wayland (GNOME) may have no monitor here and ignores move(); the
+            # page then opens where the compositor puts it.
+            monitor = display.get_primary_monitor()
+            if monitor is None and display.get_n_monitors() > 0:
+                monitor = display.get_monitor(0)
+            if monitor is not None:
+                geom = monitor.get_geometry()
+                pos_x = geom.x + (geom.width - width) // 2
+                pos_y = geom.y + max((geom.height - height) // 2, 80)
+                try:
+                    win.move(pos_x, pos_y)
+                except Exception:
+                    pass
+
+        def on_destroy(self, _win):
+            self.win = None
+
+        def on_tile_click(self, _tile, event, action):
+            if event.button != 1:
+                return False
+            self.confirm(action)
+            return True
+
+        def confirm(self, action):
+            dialog = Gtk.MessageDialog(
+                transient_for=self.win, modal=True,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.NONE, text=action["title"],
+                secondary_text=action["ask"])
+            dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dialog.add_button(action["title"], Gtk.ResponseType.OK)
+            dialog.set_default_response(Gtk.ResponseType.CANCEL)
+            response = dialog.run()
+            dialog.destroy()
+            if response != Gtk.ResponseType.OK:
+                return
+            error = run_action(action)
+            if error:
+                warn = Gtk.MessageDialog(
+                    transient_for=self.win, modal=True,
+                    message_type=Gtk.MessageType.WARNING,
+                    buttons=Gtk.ButtonsType.OK,
+                    text="Could not run the action: %s" % error)
+                warn.run()
+                warn.destroy()
+                return
+            if os.environ.get("VACA_SESSION_PAGE_DRY") == "1":
+                return
+            if self.win is not None:
+                self.win.close()
+
+        def on_key(self, _win, event):
+            if event.keyval == Gdk.KEY_Escape and self.win is not None:
+                self.win.close()
+                return True
+            return False
+
+    app = SessionPage()
+    return app.run(None)
+
+
+def main(argv):
+    if "--selftest" in argv[1:]:
+        return selftest()
+    if "--help" in argv[1:] or "-h" in argv[1:]:
+        print(__doc__)
+        return 0
+    return run_gui()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

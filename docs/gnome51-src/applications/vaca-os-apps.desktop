@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Vaca Apps
+Comment=All apps in one page, with folders
+Exec=/usr/local/bin/vaca-apps-page
+Icon=applications-other
+Terminal=false
+StartupNotify=false
+Categories=System;Utility;X-Vaca;

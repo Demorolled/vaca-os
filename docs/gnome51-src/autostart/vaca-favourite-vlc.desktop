@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=VLC media player
+Comment=vaca: opens at login because you use it (10 opens)
+Exec=/usr/local/bin/vassist-apps open vlc --restored
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-XFCE-Autostart-enabled=true

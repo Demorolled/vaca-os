@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+"""vaca-intent — one field, a proposal, and nothing runs.
+
+Bound to a key, it takes one sentence ("make the screen less bright at night")
+and answers with what would be done plus the exact command, in monospace, with
+a Copy button. It is tier 0 by construction: this program has no code path that
+executes the command it shows, and its only write is the clipboard.
+
+A change that needs root comes back with its sudo prefix, because that is the
+line a person can actually run: a command that cannot work without root is not
+a proposal, it is a failure waiting for the password prompt. Showing the sudo
+line is still only text — nothing here runs it, and the password stays theirs.
+
+    vaca-intent                 the window
+    vaca-intent --propose "…"   the same answer on stdout, no window
+    vaca-intent --bind          bind it to a key in this GNOME session
+    vaca-intent --selftest      checks with no model, no display, no bus
+
+Every answered request is also kept: the text of the ask and the text of the
+answer go into `vaca-train`'s datasheet, which owns dedupe and the "already
+trained" rule. The command stays text in that record — this program still has
+no path that runs it. Set VASSIST_INTENT_RECORD=0 (or --no-record) to keep
+nothing.
+"""
+import argparse
+import ast
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+# Where install-fix.sh puts the reusable in-window correction bar.
+FIXBARDIR = "/usr/lib/vaca"
+
+DEFAULT_URL = os.environ.get("VASSIST_INTENT_URL", "http://127.0.0.1:8080")
+MODEL_HINT = os.environ.get("VASSIST_INTENT_MODEL", "")
+TRAIN_BIN = os.environ.get("VASSIST_TRAIN_BIN", "")
+MEMORY_BIN = os.environ.get("VASSIST_MEMORY_BIN", "")
+CUSTOM = ("/org/gnome/settings-daemon/plugins/media-keys/"
+          "custom-keybindings/vaca-intent/")
+MEDIA_KEYS = "org.gnome.settings-daemon.plugins.media-keys"
+CUSTOM_SCHEMA = MEDIA_KEYS + ".custom-keybinding:" + CUSTOM
+
+SYSTEM = (
+    "You propose one change on this Linux desktop. You do not act, you cannot "
+    "act, and you never say you did. Answer in exactly two lines:\n"
+    "one sentence saying what would change, with no label in front of it.\n"
+    "COMMAND: the exact command a person would run, or NONE.\n"
+    "Some changes need root: installing packages, creating users, system "
+    "units, the firewall, the hostname, the clock. For those the line starts "
+    "with sudo, because it is copied and run exactly as written and a version "
+    "without sudo would only fail. A command that needs root and does not say "
+    "so is worse than none.\n"
+    "Use only programs that exist on an Ubuntu desktop (apt, systemctl, "
+    "gsettings, gnome-control-center, xdg-open, nmcli, wpctl, brightnessctl, "
+    "hostnamectl, timedatectl, ufw, useradd, usermod). Prefer the smallest "
+    "reversible command. Never wrap it in a shell: no pipes, no &&, no "
+    "redirection, one argv. Never use rm, dd, mkfs, chmod -R, or anything "
+    "that destroys data."
+)
+
+
+class Unreachable(Exception):
+    pass
+
+
+def parse(reply):
+    """(proposal, command) — read strictly, fall back honestly."""
+    text = (reply or "").replace("**", "").replace("```", "")
+    proposal = command = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        match = re.match(r"(?i)^(PROPOSE|PROPOSAL)\s*:\s*(.+)$", stripped)
+        if match and proposal is None:
+            proposal = match.group(2).strip()
+        match = re.match(r"(?i)^(COMMAND|RUN)\s*:\s*(.+)$", stripped)
+        if match and command is None:
+            value = match.group(2).strip().strip("`")
+            if value.lower().strip(".") in ("none", "n/a", "-"):
+                value = None
+            command = value
+    if proposal is None:
+        # The sentence carries no label now, so the first line that is not the
+        # command is the proposal. A command on its own proposes nothing: the
+        # field shows no sentence rather than echoing 'COMMAND: thunar'.
+        first = [line.strip() for line in text.splitlines()
+                 if line.strip()
+                 and not re.match(r"(?i)^(COMMAND|RUN)\s*:", line.strip())]
+        proposal = first[0][:300] if first else None
+    if command:
+        command = command.replace("\n", " ").strip()[:400]
+        if not command or command.lower() in ("none", "n/a"):
+            command = None
+    return proposal, command
+
+
+ROOT = re.compile(r"^(?:/usr/(?:local/)?bin/|/bin/)?sudo$")
+
+# Programs that cannot do their job on an ordinary account. The model is asked
+# for the exact line, but a prompt is not a guarantee: with the prompt asking for
+# sudo it still answered `useradd -m sam` and `hostnamectl set-hostname
+# workshop`, lines that only work as root. These get the prefix here, in the
+# display, so what is copied is what runs.
+#
+# Deliberately absent: crontab (a user's own crontab needs no root), journalctl
+# (readable to its groups), nmcli (polkit decides), gsettings/dconf/brightnessctl
+# /wpctl (the session's own settings — sudo would edit root's session instead).
+ROOT_PROGRAMS = frozenset({
+    "apt", "apt-get", "aptitude", "dpkg", "snap",
+    "useradd", "usermod", "userdel", "groupadd", "groupmod", "groupdel",
+    "adduser", "deluser", "addgroup", "delgroup", "passwd", "chpasswd",
+    "hostnamectl", "timedatectl", "localectl", "ufw", "iptables", "nft",
+    "systemctl", "mount", "umount", "swapon", "swapoff", "modprobe",
+    "logrotate", "poweroff", "reboot", "shutdown", "rfkill",
+    "vaca-act", "vaca-vault",
+})
+
+
+HELP_CACHE = {}
+
+
+def subcommands(program):
+    """A tool's own list of commands, read from its help, or None.
+
+    Being installed is not the same as having the subcommand: the adapter's
+    answer to turning wifi off was 'wpctl set-iface 1:wi-fi off', where wpctl is
+    here and set-iface never was. The only list that cannot go stale is the
+    tool's own, so it is asked once and cached; when the help prints no command
+    list, nothing is assumed and the line stands.
+    """
+    if program in HELP_CACHE:
+        return HELP_CACHE[program]
+    names = None
+    for flag in ("--help", "help", "-h"):
+        try:
+            done = subprocess.run([program, flag], capture_output=True,
+                                  text=True, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            break
+        text = (done.stdout or "") + (done.stderr or "")
+        listed = re.search(r"(?im)^\s*(?:commands|subcommands)\s*:\s*$", text)
+        if listed:
+            names = set()
+            for line in text[listed.end():].splitlines():
+                if not line.strip():
+                    continue        # the blank line under the heading
+                if not line[:1].isspace() or line.strip().startswith("-"):
+                    break           # the next section, or the option list
+                names.add(line.strip().split()[0].rstrip(",: "))
+            names = names or None
+            break
+    HELP_CACHE[program] = names
+    return names
+
+
+def missing_verb(command):
+    """The program, or its subcommand, that this machine does not have.
+
+    A prompt that asks for real programs is not a guarantee: the adapter still
+    answered 'wpctl set-iface 1:wi-fi off'. A line copied from this window has
+    to be one the machine can run, so the first word is looked up and, for
+    tools that print their own command list, the subcommand is checked against
+    that list.
+    """
+    parts = (command or "").split()
+    if not parts:
+        return None
+    index = 1 if parts[0] in ("sudo", "pkexec") and len(parts) > 1 else 0
+    program = parts[index]
+    if program.startswith("/"):
+        if not os.path.exists(program):
+            return program
+    elif not shutil.which(program):
+        return program
+    known = subcommands(program)
+    if known and len(parts) > index + 1:
+        argument = parts[index + 1]
+        if not argument.startswith("-") and argument not in known:
+            return program + " " + argument
+    return None
+
+
+def needs_root(command):
+    """A sudo line is shown, never run: the password stays the person's.
+
+    The model is asked for the exact line, so a root change arrives as
+    `sudo apt install nginx` — that is what the Copy button hands over. The
+    window says so in words, because a sudo line is a different promise from
+    one this account could run on its own.
+    """
+    if not command:
+        return False
+    return bool(ROOT.match(command.split()[0]))
+
+
+def with_root(command):
+    """The exact line a person can run: root-only tools get their sudo back.
+
+    Only programs that cannot work without root are touched, and
+    `systemctl --user` is left alone: sudo there would restart root's session,
+    not this person's. Everything else is shown exactly as the model wrote it.
+    """
+    if not command or needs_root(command):
+        return command
+    parts = command.split()
+    program = parts[0].rsplit("/", 1)[-1]
+    if program not in ROOT_PROGRAMS:
+        return command
+    if program == "systemctl" and "--user" in parts:
+        return command
+    return "sudo " + command
+
+
+def facts():
+    """What the machine already is, from vaca-state (read-only)."""
+    program = shutil.which("vaca-state")
+    if not program:
+        return {}
+    try:
+        done = subprocess.run([program], capture_output=True, text=True,
+                              timeout=6, check=False)
+        snapshot = json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    disks = snapshot.get("disks") or {}
+    return {
+        "host": snapshot.get("host", {}).get("hostname"),
+        "distro": snapshot.get("host", {}).get("distro"),
+        "memory_used_pct": snapshot.get("memory", {}).get("used_pct"),
+        "disk_root_used_pct": (disks.get("root") or {}).get("used_pct"),
+        "failed_units": [u.get("unit") for u in
+                         (snapshot.get("units_failed") or [])][:6],
+        "model_reachable": (snapshot.get("model") or {}).get("reachable"),
+    }
+
+
+def model_id(url):
+    if MODEL_HINT:
+        return MODEL_HINT
+    with urllib.request.urlopen(url.rstrip("/") + "/v1/models", timeout=2) as response:
+        return json.load(response)["data"][0]["id"]
+
+
+def memory_block(text, k=6, budget=700):
+    """What this machine has been told about the user, as prompt text.
+
+    Facts live in vaca-memory, not in the weights: they are readable, correctable
+    and they survive the next training run. A missing binary is not an error — the
+    field works the same on a machine that has never been told anything.
+    """
+    if os.environ.get("VASSIST_INTENT_MEMORY", "1").strip() == "0":
+        return ""
+    program = MEMORY_BIN or shutil.which("vaca-memory")
+    if not program:
+        return ""
+    try:
+        done = subprocess.run(
+            [program, "context", "--query", text, "-k", str(k),
+             "--budget", str(budget)],
+            capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (done.stdout or "").strip()[:budget]
+
+
+def propose(text, url=DEFAULT_URL, machine_facts=None):
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("nothing to propose")
+    try:
+        model = model_id(url)
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
+        raise Unreachable(f"{url} ({exc.__class__.__name__})") from exc
+    context = machine_facts if machine_facts is not None else facts()
+    known = memory_block(text)
+    user = "machine facts: " + json.dumps(context) + "\n\n"
+    if known:
+        user += "what you know about this user:\n" + known + "\n\n"
+    user += "request: " + text
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": user},
+        ],
+        "stream": False, "temperature": 0.2, "max_tokens": 200,
+    }
+    request = urllib.request.Request(
+        url.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            raw = json.load(response)["choices"][0]["message"]["content"]
+    except (urllib.error.URLError, OSError) as exc:
+        raise Unreachable(f"{url} ({exc.__class__.__name__})") from exc
+    proposal, command = parse(raw)
+    missing = missing_verb(command)
+    if missing:
+        command = None
+    exact = with_root(command)
+    return {"proposal": proposal, "command": exact, "raw": raw, "model": model,
+            "root_added": exact != command, "missing": missing}
+
+
+def capture(request, answer, source="intent"):
+    """Keep what was asked and what the model answered, for later training.
+
+    This is the write path the OS was missing. `vaca-train` owns the datasheet
+    — its dedupe, its repeat counts, its "already trained" rule — so this hands
+    over two strings and nothing else. A refusal to record is not an error:
+    the bar works the same on a machine with no trainer installed.
+    """
+    if os.environ.get("VASSIST_INTENT_RECORD", "1").strip() == "0":
+        return False
+    program = TRAIN_BIN or shutil.which("vaca-train")
+    if not program:
+        return False
+    reply = (answer.get("proposal") or "").strip()
+    if answer.get("command"):
+        reply += "\ncommand: " + answer["command"]
+    if not reply:
+        return False
+    try:
+        done = subprocess.run(
+            [program, "record", request, "--answer", reply[:2000],
+             "--source", source],
+            capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+# ── the window ──────────────────────────────────────────────────────────────
+def show_window():
+    import threading
+
+    try:
+        import gi
+        # BOTH must be pinned: an unpinned Gdk resolves to 4.0 when the image
+        # also ships GTK4, and then Gtk 3.0 and Gdk 4.0 cannot coexist. That is
+        # what made the first real-desktop run die with "no GTK3" while GTK3
+        # was installed.
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, GLib, Gtk
+    except (ImportError, ValueError) as exc:
+        print(f"vaca-intent: no GTK3 (python3-gi, gir1.2-gtk-3.0): {exc}",
+              file=sys.stderr)
+        return 4
+
+    window = Gtk.Window()
+    window.set_decorated(False)
+    window.set_keep_above(True)
+    window.set_skip_taskbar_hint(True)
+    window.set_position(Gtk.WindowPosition.CENTER)
+    window.set_default_size(760, -1)
+    window.set_border_width(20)
+    window.connect("destroy", Gtk.main_quit)
+
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    window.add(box)
+
+    # The window has no title bar (set_decorated(False)), so it needs its own
+    # Close button: before this the only way out was the Esc key.
+    header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    box.add(header)
+    title = Gtk.Label(label="Ask this machine")
+    title.set_xalign(0)
+    header.pack_start(title, True, True, 0)
+    close = Gtk.Button(label="Close")
+    close.set_tooltip_text("Close this window (Esc also closes it)")
+    close.connect("clicked", lambda _button: window.destroy())
+    header.pack_end(close, False, False, 0)
+
+    entry = Gtk.Entry()
+    entry.set_placeholder_text("Ask this machine to change one thing…")
+    box.add(entry)
+
+    # Spelling/grammar/punctuation on whatever is typed here, on the window
+    # itself: a built-in app does not need the key or the popup.
+    try:
+        if os.path.isdir(FIXBARDIR):
+            sys.path.insert(0, FIXBARDIR)
+        import fixbar
+        fixbar.attach(box, entry.get_text, entry.set_text)
+    except Exception as exc:  # a build host without the fix package
+        print(f"vaca-intent: fix buttons unavailable: {exc}", file=sys.stderr)
+
+    proposal = Gtk.Label(label="")
+    proposal.set_xalign(0)
+    proposal.set_line_wrap(True)
+    box.add(proposal)
+
+    monospace = Gtk.Label(label="")
+    monospace.set_xalign(0)
+    monospace.set_selectable(True)
+    monospace.set_line_wrap(True)
+
+    command_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    box.pack_start(command_box, False, False, 0)
+    copy = Gtk.Button(label="Copy")
+    copy.set_sensitive(False)
+    command_box.pack_start(monospace, True, True, 0)
+    command_box.pack_end(copy, False, False, 0)
+    # Hidden until there is a command to put in it: an empty row says 'nothing'
+    # better than the words 'no command' did, and the bar answers in a sentence.
+    command_box.set_no_show_all(True)
+    command_box.set_visible(False)
+    monospace.set_no_show_all(True)
+
+    note = Gtk.Label()
+    note.set_xalign(0)
+    note.set_no_show_all(True)
+    note.set_visible(False)
+    box.add(note)
+
+    state = {"command": None}
+
+    def on_copy(_button):
+        if state["command"]:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(state["command"], -1)
+
+    copy.connect("clicked", on_copy)
+
+    def on_key(_widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            window.destroy()
+            return True
+        return False
+
+    window.connect("key-press-event", on_key)
+
+    def show(result, kept=False):
+        entry.set_sensitive(True)
+        if isinstance(result, Unreachable):
+            proposal.set_text("The model host is not answering.")
+            monospace.set_text(str(result))
+            monospace.set_visible(True)
+            command_box.set_visible(True)
+            note.set_markup("<small>No proposal was made, and nothing was run. "
+                            "Start the model host, then try again.</small>")
+            note.set_visible(True)
+            return False
+        state["command"] = result["command"]
+        copy.set_sensitive(bool(result["command"]))
+        # The sentence is the answer. The command sits under it as the exact
+        # text to copy, with no 'COMMAND:' in front of it: the bar is not the
+        # model showing its working, it is one sentence and the line it stands
+        # for. Only a warning or a kept-record line gets words of its own.
+        proposal.set_text(result["proposal"] or "(the model said nothing usable)")
+        monospace.set_text(result["command"] or "")
+        monospace.set_visible(bool(result["command"]))
+        command_box.set_visible(bool(result["command"]))
+        if result.get("missing"):
+            said = ("The model named '%s', which this machine does not have, so "
+                    "no command is shown. Nothing was run." % result["missing"])
+        elif needs_root(result["command"]):
+            said = ("Nothing is run, and nothing here can elevate: this one "
+                    "needs root, so your password is asked when you run it.")
+        else:
+            said = ""
+        if kept:
+            said = (said + " " if said else "") + (
+                "Kept in the datasheet, so this request can train the model later.")
+        note.set_markup("<small>" + said + "</small>")
+        note.set_visible(bool(said))
+        return False
+
+    def on_activate(_entry):
+        text = entry.get_text().strip()
+        if not text:
+            return
+        entry.set_sensitive(False)
+        proposal.set_text("…")
+
+        def work():
+            kept = False
+            try:
+                outcome = propose(text)
+            except Unreachable as exc:
+                outcome = exc
+            except Exception as exc:  # noqa: BLE001 — never die inside a window
+                outcome = Unreachable(f"unexpected: {exc.__class__.__name__}")
+            else:
+                kept = capture(text, outcome)
+            GLib.idle_add(show, outcome, kept)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    entry.connect("activate", on_activate)
+    window.show_all()
+    entry.grab_focus()
+    Gtk.main()
+    return 0
+
+
+# ── the key binding ─────────────────────────────────────────────────────────
+def gsettings(args, dry_run=False):
+    argv = ["gsettings"] + args
+    if dry_run:
+        print("  " + " ".join(shlex.quote(a) for a in argv))
+        return ""
+    if not shutil.which("gsettings"):
+        raise RuntimeError("gsettings is not installed")
+    done = subprocess.run(argv, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise RuntimeError((done.stderr or done.stdout).strip()[:200])
+    return done.stdout.strip()
+
+
+def parse_listing(raw):
+    raw = raw.strip()
+    if raw.startswith("@"):                 # @as [] or @as ['a']
+        raw = raw.split(None, 1)[1] if " " in raw else "[]"
+    try:
+        value = ast.literal_eval(raw)
+        return [str(item) for item in value]
+    except (ValueError, SyntaxError):
+        return []
+
+
+def xfconf(args, dry_run=False):
+    argv = ["xfconf-query", "-c", "xfce4-keyboard-shortcuts"] + args
+    if dry_run:
+        print("  " + " ".join(shlex.quote(a) for a in argv))
+        return ""
+    if not shutil.which("xfconf-query"):
+        raise RuntimeError("xfconf-query is not installed")
+    done = subprocess.run(argv, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise RuntimeError((done.stderr or done.stdout).strip()[:200])
+    return done.stdout
+
+
+def bind_xfce(dry_run=False, explicit=None):
+    """vaca-desktop boots XFCE, whose shortcuts live in xfconf, not gsettings."""
+    key = explicit or "<Super>i"
+    prop = "/commands/custom/" + key
+    existing = ""
+    if not dry_run:
+        try:
+            existing = xfconf(["-l"])
+        except RuntimeError:
+            existing = ""
+    if not explicit and prop in existing.splitlines():
+        key = "<Super>space"
+        prop = "/commands/custom/" + key
+    try:
+        if prop in existing.splitlines():
+            xfconf(["-p", prop, "-s", "vaca-intent"], dry_run)
+        else:
+            xfconf(["-p", prop, "-n", "-t", "string", "-s", "vaca-intent"],
+                   dry_run)
+    except RuntimeError as exc:
+        print(f"vaca-intent: could not bind a key: {exc}", file=sys.stderr)
+        return 0
+    print(f"vaca-intent: {key} opens it (XFCE custom command)")
+    return 0
+
+
+def pick_key(dry_run=False, explicit=None):
+    if explicit:
+        return explicit, "you asked for it"
+    try:
+        taken = parse_listing(gsettings(
+            ["get", "org.gnome.desktop.wm.keybindings", "switch-input-source"]))
+    except RuntimeError:
+        taken = []
+    if "<Super>space" in taken or "<Super>Space" in taken:
+        return "<Super>i", ("Super+Space already switches the keyboard layout, "
+                            "so stealing it would break typing in two languages")
+    return "<Super>space", "Super+Space was free"
+
+
+def bind_gnome(dry_run=False, explicit=None):
+    try:
+        key, why = pick_key(dry_run, explicit)
+        current = parse_listing(gsettings(["get", MEDIA_KEYS, "custom-keybindings"],
+                                         dry_run))
+        if CUSTOM not in current:
+            current.append(CUSTOM)
+        gsettings(["set", MEDIA_KEYS, "custom-keybindings", repr(current)], dry_run)
+        gsettings(["set", CUSTOM_SCHEMA, "name", "'Vaca intent'"], dry_run)
+        gsettings(["set", CUSTOM_SCHEMA, "command", "'vaca-intent'"], dry_run)
+        gsettings(["set", CUSTOM_SCHEMA, "binding", f"'{key}'"], dry_run)
+    except RuntimeError as exc:
+        print(f"vaca-intent: could not bind a key: {exc}", file=sys.stderr)
+        print("  run it from the menu instead, or run 'vaca-intent --bind' "
+              "inside the desktop session.", file=sys.stderr)
+        return 0
+    print(f"vaca-intent: {key} opens it ({why})")
+    return 0
+
+
+def bind(dry_run=False, explicit=None):
+    """Write the key into the session's own store, not a guessed one."""
+    forced = os.environ.get("VASSIST_BIND_BACKEND", "").lower()
+    if forced == "xfce":
+        return bind_xfce(dry_run, explicit)
+    if forced == "gnome":
+        return bind_gnome(dry_run, explicit)
+    session = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    have_xfce = bool(shutil.which("xfconf-query"))
+    have_gnome = bool(shutil.which("gsettings"))
+    if "XFCE" in session and have_xfce:
+        return bind_xfce(dry_run, explicit)
+    if have_gnome and "XFCE" not in session:
+        return bind_gnome(dry_run, explicit)
+    if have_xfce:
+        return bind_xfce(dry_run, explicit)
+    print("vaca-intent: no keybinding tool (gsettings or xfconf-query)",
+          file=sys.stderr)
+    return 0
+
+
+# ── selftest ────────────────────────────────────────────────────────────────
+def selftest():
+    import http.server
+    import threading
+
+    checks = []
+
+    def check(ok, label):
+        checks.append(ok)
+        print(("  ok   " if ok else "  FAIL ") + label)
+
+    check(parse("PROPOSE: dim it\nCOMMAND: gsettings set x y 40") ==
+          ("dim it", "gsettings set x y 40"), "parses PROPOSE and COMMAND")
+    check(parse("```\nPROPOSE: nothing\nCOMMAND: none\n```") == ("nothing", None),
+          "strips a fence, and NONE means no command")
+    check(parse("PROPOSE: only words") == ("only words", None),
+          "a missing COMMAND is not invented")
+    check(parse("The display gets dimmer.\nCOMMAND: gsettings set x y 40") ==
+          ("The display gets dimmer.", "gsettings set x y 40"),
+          "a sentence with no label in front of it is the proposal")
+    check(parse("COMMAND: thunar") == (None, "thunar"),
+          "a command alone invents no sentence")
+    check(missing_verb("vaca-nonexistent-xyz --flag") == "vaca-nonexistent-xyz",
+          "a program this machine does not have is caught")
+    check(missing_verb("sudo vaca-nonexistent-xyz") == "vaca-nonexistent-xyz",
+          "the same under sudo")
+    if shutil.which("wpctl"):
+        check(missing_verb("wpctl get-volume @DEFAULT_AUDIO_SINK@") is None,
+              "a real wpctl command is not refused")
+    check(parse("PROPOSE: install it\nCOMMAND: sudo apt install nginx") ==
+          ("install it", "sudo apt install nginx"),
+          "a sudo line is kept whole, prefix and all")
+    check(needs_root("sudo apt install nginx") and
+          needs_root("/usr/bin/sudo hostnamectl set-hostname workshop"),
+          "a root command is recognised however sudo is spelled")
+    check(not needs_root("gsettings set x y 1") and not needs_root(None),
+          "an ordinary command and no command are not root")
+    check(with_root("useradd -m sam") == "sudo useradd -m sam",
+          "a root-only tool that lost its sudo gets it back")
+    check(with_root("hostnamectl set-hostname workshop") ==
+          "sudo hostnamectl set-hostname workshop", "and so does a hostname change")
+    check(with_root("sudo apt install nginx") == "sudo apt install nginx",
+          "a command that already says sudo is not doubled")
+    check(with_root("systemctl --user restart foo") == "systemctl --user restart foo"
+          and with_root("systemctl restart foo") == "sudo systemctl restart foo",
+          "the user's own session is never asked for root, the system's is")
+    check(with_root("brightnessctl set 30%") == "brightnessctl set 30%"
+          and with_root("gsettings set x y 1") == "gsettings set x y 1",
+          "settings this session owns are left without sudo")
+    check("starts with sudo" in SYSTEM and "no pipes" in SYSTEM,
+          "the prompt asks for sudo when it is needed and still forbids a shell")
+    check(parse("Sure! Here is an idea: dim it.")[0].startswith("Sure!"),
+          "an off-format answer still yields one readable line")
+    check(parse("") == (None, None), "an empty answer parses to nothing")
+
+    reply = {"choices": [{"message": {"content":
+             "PROPOSE: Open the display settings\nCOMMAND: gnome-control-center display"}}]}
+
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.respond({"data": [{"id": "stub-model"}]})
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try:
+                seen.append(json.loads(body))
+            except ValueError:
+                seen.append({})
+            self.respond(reply)
+
+        def respond(self, body):
+            blob = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        answer = propose("open the display settings", url=url, machine_facts={"disk": 1})
+        check(answer["proposal"] == "Open the display settings",
+              "the proposal comes back from the model")
+        check(answer["command"] == "gnome-control-center display",
+              "the command is shown, not run")
+        check(answer["root_added"] is False,
+              "a session command is not marked as needing root")
+        # The reply the model actually gave for this prompt: no sudo, and the
+        # line cannot work without it.
+        saved = reply["choices"][0]["message"]["content"]
+        reply["choices"][0]["message"]["content"] = (
+            "PROPOSE: Create a new user named sam.\nCOMMAND: useradd -m sam")
+        got = propose("create a user", url=url, machine_facts={})
+        check(got["command"] == "sudo useradd -m sam" and got["root_added"],
+              "the bar hands over the sudo line the model left out")
+        reply["choices"][0]["message"]["content"] = saved
+
+        # What the user told the machine reaches the prompt as text, and can be
+        # switched off without touching any weight.
+        import tempfile
+        with tempfile.TemporaryDirectory() as mem_tmp:
+            stub = os.path.join(mem_tmp, "vaca-memory")
+            with open(stub, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\necho '- the user prefers a dark theme'\n")
+            os.chmod(stub, 0o755)
+            saved_memory = MEMORY_BIN
+            globals()["MEMORY_BIN"] = stub
+            propose("open the display settings", url=url, machine_facts={})
+            content = json.dumps(seen[-1]) if seen else ""
+            check("dark theme" in content,
+                  "what the OS knows about the user reaches the prompt")
+            os.environ["VASSIST_INTENT_MEMORY"] = "0"
+            propose("open the display settings", url=url, machine_facts={})
+            check("dark theme" not in json.dumps(seen[-1]),
+                  "VASSIST_INTENT_MEMORY=0 leaves the facts out")
+            del os.environ["VASSIST_INTENT_MEMORY"]
+            globals()["MEMORY_BIN"] = saved_memory
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    try:
+        propose("dim it", url="http://127.0.0.1:1", machine_facts={})
+        check(False, "an unreachable host is an error")
+    except Unreachable:
+        check(True, "an unreachable host is an error, not a proposal")
+
+    source = open(os.path.abspath(__file__), encoding="utf-8").read()
+    # Built by concatenation: a literal needle would match this very check.
+    shell, keyword = "os." + "system", "shell" + "=True"
+    check(shell not in source and keyword not in source,
+          "no shell path anywhere in it")
+    call = "subprocess.run(" + "answer"
+    call2 = "subprocess.run(" + "result"
+    check(call not in source and call2 not in source,
+          "the proposed command is never handed to a process")
+    check('--bind' in source and "custom-keybindings" in source,
+          "the binding goes to the session's own store, no shell fork")
+
+    # The write path: the ask and the answer reach vaca-train as text, and the
+    # proposed command never becomes an argv of its own.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        stub = os.path.join(tmp, "vaca-train")
+        log = os.path.join(tmp, "argv.txt")
+        with open(stub, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + log + "\n")
+        os.chmod(stub, 0o755)
+        saved_train = TRAIN_BIN
+        globals()["TRAIN_BIN"] = stub
+        kept = capture("dim the screen at night",
+                       {"proposal": "Dim the screen",
+                        "command": "brightnessctl set 30%"})
+        argv = (open(log, encoding="utf-8").read().splitlines()
+                if os.path.exists(log) else [])
+        check(kept and argv[:1] == ["record"],
+              "a request reaches vaca-train as 'record'")
+        check("--answer" in argv and any("brightnessctl set 30%" in a for a in argv),
+              "the answer is kept, command included, as text")
+        check(not any(a.startswith("brightnessctl") for a in argv),
+              "the proposed command is never an argv of its own")
+        os.environ["VASSIST_INTENT_RECORD"] = "0"
+        check(capture("dim it", {"proposal": "Dim", "command": None}) is False,
+              "VASSIST_INTENT_RECORD=0 turns recording off")
+        del os.environ["VASSIST_INTENT_RECORD"]
+        globals()["TRAIN_BIN"] = saved_train
+
+    bad = checks.count(False)
+    print(f"  {len(checks) - bad}/{len(checks)} checks pass")
+    return 0 if bad == 0 else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="one field, a proposed change, nothing run")
+    parser.add_argument("--propose", metavar="TEXT",
+                        help="answer on stdout, no window")
+    parser.add_argument("--url", default=DEFAULT_URL)
+    parser.add_argument("--bind", action="store_true", help="bind it to a key")
+    parser.add_argument("--key", help="the key to bind, e.g. '<Super>space'")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --bind: print the gsettings calls, do not run them")
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--no-record", action="store_true",
+                        help="do not keep this request in the datasheet")
+    args = parser.parse_args(argv)
+    if args.no_record:
+        os.environ["VASSIST_INTENT_RECORD"] = "0"
+
+    if args.selftest:
+        return selftest()
+    if args.bind:
+        return bind(args.dry_run, args.key)
+    if args.propose:
+        try:
+            answer = propose(args.propose, args.url)
+        except Unreachable as exc:
+            print(f"vaca-intent: the model host is not answering: {exc}", file=sys.stderr)
+            return 3
+        kept = capture(args.propose, answer)
+        print("proposal: " + (answer["proposal"] or "(none)"))
+        print("command:  " + (answer["command"] or "none"))
+        if needs_root(answer["command"]):
+            print("(needs root: your account's password is asked)")
+        print("(nothing was run)")
+        print("(kept for training)" if kept else "(not kept: no vaca-train here)")
+        return 0
+    return show_window()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

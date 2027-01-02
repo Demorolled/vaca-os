@@ -1,0 +1,41 @@
+#!/bin/bash
+# vaca-gnome-setup -- the GNOME settings that make the Vaca desktop usable in
+# a GNOME (Wayland) session. Takes no arguments, never fails the login: every
+# gsettings call is best-effort. Runs from vaca-session for the "gnome" door,
+# before gnome-session starts. Safe to run again at any time.
+set -u
+
+run() { gsettings "$@" >/dev/null 2>&1 || true; }
+
+# Vaca Apps (the whole app grid with folders) is pinned first in the dock.
+# The apps the person pinned stay; ours is only added when it is missing.
+fav=$(gsettings get org.gnome.shell favorite-apps 2>/dev/null || echo "[]")
+case "$fav" in
+  *vaca-os-apps.desktop*) ;;
+  ""|"[]"|"@as []")
+    run set org.gnome.shell favorite-apps \
+      "['vaca-os-apps.desktop', 'firefox_firefox.desktop', 'org.gnome.Nautilus.desktop', 'vaca-settings.desktop', 'org.gnome.Console.desktop']" ;;
+  \[*)
+    run set org.gnome.shell favorite-apps \
+      "$(printf '%s' "$fav" | sed "s/^\[/['vaca-os-apps.desktop', /")" ;;
+esac
+
+# Desktop icons: the ~/Desktop launchers are drawn by the desktop-icons
+# extension (ding@rastersoft.com) when it is installed.
+enabled=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || echo "@as []")
+add_ext() {
+  ext=$1
+  [ -d "/usr/share/gnome-shell/extensions/$ext" ] || return 0
+  case "$enabled" in *"$ext"*) return 0 ;; esac
+  case "$enabled" in
+    ""|"@as []"|"[]") enabled="['$ext']" ;;
+    *) enabled=$(printf '%s' "$enabled" | sed "s/^@as //; s/^\[/['$ext', /") ;;
+  esac
+}
+add_ext ding@rastersoft.com
+add_ext ubuntu-dock@ubuntu.com
+run set org.gnome.shell enabled-extensions "$enabled"
+
+# Light look, like the Vaca themes.
+run set org.gnome.desktop.interface color-scheme default
+exit 0

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vaca chat focus
+Comment=Give the chat window keyboard focus after the session starts
+Exec=/bin/bash -c "sleep 8; exec $HOME/bin/vaca-chat-focus --watch"
+Terminal=false
+X-GNOME-Autostart-enabled=false
+Hidden=true

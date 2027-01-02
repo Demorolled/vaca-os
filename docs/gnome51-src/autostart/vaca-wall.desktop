@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vaca animated wallpaper
+Comment=Resume the animation chosen with vaca-wall
+Exec=/usr/local/bin/vassist-wall resume
+Terminal=false
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

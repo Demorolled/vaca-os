@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VACA window manager keeper
+Comment=Starts xfwm4 again if the session loses its window manager
+Exec=/usr/local/bin/vassist-wm-keep
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+NotShowIn=GNOME;

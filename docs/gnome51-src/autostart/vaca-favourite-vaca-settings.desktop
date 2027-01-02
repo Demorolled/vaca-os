@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Vaca Control Panel
+Comment=vaca: opens at login because you use it (10 opens)
+Exec=/usr/local/bin/vassist-apps open vaca-settings --restored
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-XFCE-Autostart-enabled=true

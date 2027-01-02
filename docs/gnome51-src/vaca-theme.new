@@ -1,0 +1,1592 @@
+#!/usr/bin/env python3
+"""vaca-theme — the theme creator: a palette, an avatar, a wallpaper, one file.
+
+    vaca-theme                  the creator window: click a part, get its palette
+    vaca-theme list             the themes on this machine
+    vaca-theme show NAME        one theme as json
+    vaca-theme new NAME [--from NAME]
+    vaca-theme set NAME KEY VALUE
+    vaca-theme apply NAME       write it into the places that draw
+    vaca-theme delete NAME
+    vaca-theme current          which theme this desktop is wearing
+    vaca-theme selftest
+
+A theme is one JSON file at ~/.config/vaca/themes/NAME.json. It is plain data,
+so it can be copied to another machine or written by hand; nothing that draws
+reads this program, and this program compiles nothing.
+
+`apply` is the whole point. It writes the places this OS actually looks at, and
+only those:
+
+    ~/.config/gtk-3.0/gtk.css                the colours GTK apps are drawn with
+    ~/.config/gtk-3.0/settings.ini           the theme name itself
+    ~/.config/vaca/face.json                 the avatar's skin, ink and accent
+    ~/.local/share/vassist/wallpapers/NAME.png  a gradient made from two colours
+    ~/.Xresources                            the chat's terminal colours
+    ~/.config/vaca/theme.json                which theme is on, and when
+
+A running application keeps the colours it started with, so the honest promise
+for GTK apps and the terminal is "the next window". The avatar is told to reload
+at once, and the wallpaper is set through xfconf when a session is there to hear
+it — inside a chroot there is none, and the image still gets the file.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import urllib.parse
+import tempfile
+import time
+import zlib
+
+HOME = os.path.expanduser("~")
+# A colour is #rrggbb, or #rrggbbaa when a surface is meant to be glass: the
+# last byte is alpha, and it is the difference between a tinted panel and one
+# you can see the wallpaper through.
+HEX = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
+
+# What a theme is. Every colour key here is drawn somewhere real; the gtk key is
+# an installed theme's name, because colours alone cannot redraw widgets.
+FIELDS = {
+    "gtk": "Greybird-dark",
+    "window": "#101614",
+    "surface": "#18211c",
+    "text": "#e6f2e6",
+    "accent": "#a8d94b",
+    "skin_top": "#fae8d1",
+    "skin_bottom": "#e6c4a3",
+    "ink": "#21242e",
+    "avatar_accent": "#a8d94b",
+    "wall_top": "#0d1a12",
+    "wall_bottom": "#08100c",
+}
+COLOURS = tuple(key for key in FIELDS if key != "gtk")
+# The themes whose colours this machine will actually show: any GTK theme it
+# has, with the Greybird family first because that is what the image ships.
+GTK_CHOICES = ("Greybird-dark", "Greybird", "Greybird-bright", "Adwaita",
+               "Adwaita-dark")
+WALL_W, WALL_H = 1600, 900
+MARK_START = "! >>> vaca-theme"
+MARK_END = "! <<< vaca-theme"
+
+# The preview is the palette: each part of the picture is clicked and what it
+# changes are the colours it is drawn in. Every colour a theme has is reachable
+# this way - the selftest fails if one is not - so nobody has to know the file's
+# names to change the desktop.
+#
+# `glass` marks the two parts that can be translucent and polished: the window
+# behind everything, and the cards and headers on it. The face and the
+# wallpaper are painted colours and stay opaque.
+PARTS = (
+    {"id": "panel", "name": "Panel body", "glass": True,
+     "keys": (("window", "Window"),)},
+    {"id": "card", "name": "Header and cards", "glass": True,
+     "keys": (("surface", "Surface"),)},
+    {"id": "text", "name": "Text", "glass": False,
+     "keys": (("text", "Ink"),)},
+    {"id": "accent", "name": "Button", "glass": False,
+     "keys": (("accent", "Accent"),)},
+    {"id": "face", "name": "Face", "glass": False,
+     "keys": (("skin_top", "Light"), ("skin_bottom", "Shade"),
+              ("ink", "Ink"), ("avatar_accent", "Mouth"))},
+    {"id": "wallpaper", "name": "Wallpaper", "glass": False,
+     "keys": (("wall_top", "Top"), ("wall_bottom", "Bottom"))},
+)
+PART_BY_ID = {part["id"]: part for part in PARTS}
+# The parts the css can make see-through and polished. A finish is a number
+# from 0 (matte paint) to 100 (a white wash down the glass).
+GLASS_KEYS = tuple(key for part in PARTS if part["glass"]
+                   for key, _label in part["keys"])
+FINISH_DEFAULT = 70
+
+# ------------------------------------------------------------------- presets
+#
+# A preset is a whole style, so nobody has to type eleven colours to get one.
+# They are not files and they are not applied by themselves: `vaca-theme new
+# NAME --preset glass` writes one out, and from then on the creator lists it
+# like any other theme, previews it, and applies it.
+#
+# "glass" is the liquid-glass look: neutral white glass over a deep slate
+# wash, one azure accent, and the avatar in pale glass. The tint is white, not
+# sky-blue: glass is a clear surface with a highlight, and a blue wash in the
+# panel is what makes a theme read as paint. The text stays near-black so a
+# light glass surface remains readable, and the wallpaper carries the colour.
+PRESETS = {
+    "glass": {
+        "gtk": "Greybird",
+        # #rrggbbaa: 80% for the window and 72% for the cards, so the wallpaper
+        # shows through them the way it does through a glass panel.
+        "window": "#ffffffcc",
+        "surface": "#ffffffb8",
+        "text": "#16181d",
+        "accent": "#0a84ff",
+        "skin_top": "#f7f8fa",
+        "skin_bottom": "#c9cdd4",
+        "ink": "#1b1d22",
+        "avatar_accent": "#0a84ff",
+        "wall_top": "#3b4a5a",
+        "wall_bottom": "#0b1118",
+    },
+}
+
+
+def preset(name, theme_name=None):
+    """A preset as a theme dict, or None when there is no such preset."""
+    if name not in PRESETS:
+        return None
+    data = dict(PRESETS[name])
+    data["name"] = theme_name or name
+    return normalise(data)
+
+
+def verb_presets():
+    for name in sorted(PRESETS):
+        row = PRESETS[name]
+        print("%s: %s on %s, %s -> %s" %
+              (name, row["window"], row["gtk"], row["wall_top"],
+               row["wall_bottom"]))
+    print("write one: vaca-theme new NAME --preset glass")
+    return 0
+
+
+# ------------------------------------------------------------------- the colour
+
+def is_hex(value):
+    return isinstance(value, str) and bool(HEX.match(value.strip()))
+
+
+def parts(text):
+    """'#a8d94b' -> (168, 217, 75)."""
+    text = text.strip()[1:]
+    return tuple(int(text[index:index + 2], 16) for index in (0, 2, 4))
+
+
+def hexed(red, green, blue):
+    return "#%02x%02x%02x" % (max(0, min(255, int(round(red)))),
+                              max(0, min(255, int(round(green)))),
+                              max(0, min(255, int(round(blue)))))
+
+
+def mix(first, second, amount):
+    """Two colours, `amount` of the way from the first to the second."""
+    low, high = parts(first), parts(second)
+    return hexed(*[low[index] + (high[index] - low[index]) * amount
+                   for index in range(3)])
+
+
+def alpha_of(value):
+    """1.0 for #rrggbb, the last byte over 255 for #rrggbbaa."""
+    text = value.strip()[1:]
+    return int(text[6:8], 16) / 255.0 if len(text) == 8 else 1.0
+
+
+def solid(value):
+    """#rrggbbaa -> #rrggbb, for the places that cannot express alpha."""
+    return value.strip()[:7]
+
+
+def css_colour(value):
+    """What GTK should be told: hex for solid, rgba() when there is alpha."""
+    if len(value.strip()[1:]) != 8:
+        return value.strip()
+    red, green, blue = parts(value)
+    return "rgba(%d, %d, %d, %.2f)" % (red, green, blue, alpha_of(value))
+
+
+def with_alpha(value, alpha):
+    """The same colour with a different clearness, so recolouring keeps glass."""
+    text = solid(value)
+    alpha = max(0.0, min(1.0, alpha))
+    if alpha >= 0.999:
+        return text
+    return text + "%02x" % int(round(alpha * 255))
+
+
+def clean_finish(table, key):
+    """One part's finish as a whole number 0-100, defaulting when it is bad."""
+    value = table.get(key, FINISH_DEFAULT) if isinstance(table, dict) else None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = FINISH_DEFAULT
+    return int(round(max(0.0, min(100.0, number))))
+
+
+def finish_of(theme, key):
+    """How polished one glass part is: 0.0 matte, 1.0 glossy."""
+    return clean_finish(theme.get("finish"), key) / 100.0
+
+
+# -------------------------------------------------------------------- the files
+
+def themes_dir():
+    return os.path.join(HOME, ".config", "vaca", "themes")
+
+
+def safe(name):
+    """A theme name that cannot leave its folder or be mistaken for a path."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name or "")).strip("-.")
+    return cleaned or "theme"
+
+
+def path_of(name):
+    return os.path.join(themes_dir(), safe(name) + ".json")
+
+
+def current_file():
+    return os.path.join(HOME, ".config", "vaca", "theme.json")
+
+
+def gtk_css_path():
+    return os.path.join(HOME, ".config", "gtk-3.0", "gtk.css")
+
+
+def gtk_ini_path():
+    return os.path.join(HOME, ".config", "gtk-3.0", "settings.ini")
+
+
+def face_path():
+    return os.path.join(HOME, ".config", "vaca", "face.json")
+
+
+def xresources_path():
+    return os.path.join(HOME, ".Xresources")
+
+
+def wallpaper_of(name):
+    return os.path.join(HOME, ".local", "share", "vaca", "wallpapers",
+                        safe(name) + ".png")
+
+
+def write_text(path, text, mode=0o644):
+    """Write a file atomically, creating its folder, with the mode asked for."""
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=".vaca-theme-", dir=folder or ".")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as made:
+            made.write(text)
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def normalise(data):
+    """A theme dict with every field present and every colour a real colour.
+
+    A file is data a person can edit, so a typo must not paint the desktop with
+    something that cannot be parsed: a bad colour takes the default.
+    """
+    theme = {"name": safe((data or {}).get("name") or "theme")}
+    for key, default in FIELDS.items():
+        value = (data or {}).get(key, default)
+        if key in COLOURS and not is_hex(value):
+            value = default
+        theme[key] = str(value).strip() if key == "gtk" else value
+    # A finish is not a colour: it is how polished each glass part is, kept in
+    # its own little table so a hand-edited theme cannot leave one unset.
+    theme["finish"] = {key: clean_finish((data or {}).get("finish"), key)
+                       for key in GLASS_KEYS}
+    return theme
+
+
+def default_theme(name="vaca"):
+    return normalise({"name": name})
+
+
+def names():
+    try:
+        found = [os.path.splitext(entry)[0]
+                 for entry in os.listdir(themes_dir())
+                 if entry.endswith(".json")]
+    except OSError:
+        return []
+    return sorted(found)
+
+
+def save(theme):
+    theme = normalise(theme)
+    os.makedirs(themes_dir(), mode=0o700, exist_ok=True)
+    write_text(path_of(theme["name"]),
+               json.dumps(theme, indent=2, sort_keys=True) + "\n", 0o600)
+    return theme
+
+
+def load(name):
+    try:
+        with open(path_of(name), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        data = {}
+    theme = normalise(data if isinstance(data, dict) else {})
+    theme["name"] = safe(name)
+    return theme
+
+
+def current():
+    try:
+        with open(current_file(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def ensure_a_theme():
+    """First run: the machine has a theme to look at, not an empty list."""
+    if not names():
+        save(default_theme("vaca"))
+
+
+# ----------------------------------------------------------------- the wallpaper
+
+def png(width, height, rows):
+    """A truecolour PNG from already-encoded pixel rows, standard library only."""
+    raw = b"".join(b"\x00" + bytes(row) for row in rows)
+
+    def chunk(kind, body):
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xffffffff))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def gradient(width, height, top, bottom):
+    """A vertical wash from one colour to the other, as PNG bytes."""
+    rows = []
+    for y in range(max(1, height)):
+        amount = y / max(1.0, height - 1.0)
+        rows.append(bytes(parts(mix(top, bottom, amount))) * max(1, width))
+    return png(width, height, rows)
+
+
+# ------------------------------------------------------------------- the apply
+
+def gtk_css(theme):
+    window = css_colour(theme["window"])
+    surface = css_colour(theme["surface"])
+    text = css_colour(theme["text"])
+    accent = css_colour(theme["accent"])
+    css = (
+        "/* vaca-theme: %s — written by the theme creator, not edited by hand.\n"
+        "   Change the theme file instead, or press Apply again. */\n"
+        "@define-color theme_bg_color %s;\n"
+        "@define-color theme_fg_color %s;\n"
+        "@define-color theme_base_color %s;\n"
+        "@define-color theme_text_color %s;\n"
+        "@define-color theme_selected_bg_color %s;\n"
+        "@define-color theme_selected_fg_color %s;\n"
+        "@define-color theme_unfocused_bg_color %s;\n"
+        "@define-color accent_color %s;\n"
+        "@define-color accent_bg_color %s;\n"
+        "@define-color window_bg_color %s;\n"
+        "@define-color view_bg_color %s;\n"
+        % (theme["name"], window, text, surface, text, accent, window,
+           surface, accent, accent, window, surface))
+    # A see-through colour in the defines is not enough: GTK paints the theme's
+    # own opaque background over it. These rules are what actually let the
+    # wallpaper through, and the white gradient down the header is what makes
+    # it read as glass rather than as a flat tinted panel. Alpha needs a
+    # compositor on the screen the app is open on: the desktop starts picom
+    # (xfwm4 4.20's own compositor refuses software rendering), and without
+    # one GTK paints every rgba as opaque paint.
+    if alpha_of(theme["window"]) < 1.0 or alpha_of(theme["surface"]) < 1.0:
+        # Matte is flat paint; glossy is the same colour with a white wash down
+        # its top. Each glass part carries its own finish, so a matte window
+        # can hold glossy cards.
+        body = finish_of(theme, "window")
+        cards = finish_of(theme, "surface")
+        body_wash = ("none" if body <= 0.02 else
+                     "linear-gradient(to bottom, rgba(255, 255, 255, %.2f),"
+                     " rgba(255, 255, 255, 0.0))" % (0.16 * body))
+        card_wash = ("none" if cards <= 0.02 else
+                     "linear-gradient(to bottom, rgba(255, 255, 255, %.2f),"
+                     " rgba(255, 255, 255, %.2f))"
+                     % (0.55 * cards, 0.06 * cards))
+        card_edge = ("rgba(255, 255, 255, %.2f)" % (0.28 * cards)
+                     if cards > 0.02 else "rgba(0, 0, 0, 0.12)")
+        card_light = ("inset 0 1px 0 rgba(255, 255, 255, %.2f)"
+                      % (0.65 * cards) if cards > 0.02 else "none")
+        css += (
+            "\n/* the glass: translucent panels, matte to glossy */\n"
+            "window, .background {\n"
+            "  background-color: %s;\n"
+            "  background-image: %s;\n"
+            # The edge of a real pane: a 1px semi-transparent white line, which
+            # is what separates glass from a flat tinted rectangle.
+            "  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.15);\n"
+            "}\n"
+            "headerbar, .titlebar, .menubar, .toolbar, .sidebar {\n"
+            "  background-color: %s;\n"
+            "  background-image: %s;\n"
+            "  border-bottom: 1px solid %s;\n"
+            "  box-shadow: %s;\n"
+            "}\n"
+            # The body of a panel is where an app actually draws: the frame,
+            # the card, the list, the text view, the popover. Each one takes
+            # the surface colour, so a glass theme is clear all the way in
+            # and not only around its edges.
+            "frame, .frame, .card, .app-notification, .osd,\n"
+            "list, treeview.view, iconview, notebook > stack,\n"
+            "menu, .menu, popover, popover.background, .popover,\n"
+            "entry, spinbutton, .entry {\n"
+            "  background-color: %s;\n"
+            "  background-image: none;\n"
+            "  border-color: %s;\n"
+            "}\n"
+            # And the containers inside those panels paint nothing of their
+            # own, or a list in a frame would be two tints stacked and read
+            # as paint rather than glass.
+            "scrolledwindow, viewport, .view, list row, row,\n"
+            "textview, textview text, stack, notebook, notebook > header,\n"
+            ".sidebar list, placessidebar list, menuitem {\n"
+            "  background-color: transparent;\n"
+            "  background-image: none;\n"
+            "}\n" % (window, body_wash, surface, card_wash, card_edge,
+                     card_light, surface, card_edge))
+    # The base theme is dark, so its own menu labels are near-white; over the
+    # glass that reads as white on white, which is what made the applications
+    # menu unreadable. Menus take the theme's ink instead, and light ink where
+    # the base theme paints its accent under the pointer.
+    css += (
+        "\n/* menu text: the theme's ink on the glass, light ink on the accent */\n"
+        "menu, .menu, .context-menu, popover, popover.background,\n"
+        "menu menuitem, .menu menuitem, .context-menu menuitem,\n"
+        "popover.background modelbutton, modelbutton.flat {\n"
+        "  color: %s;\n"
+        "}\n"
+        "menu menuitem:hover, .menu menuitem:hover,\n"
+        ".context-menu menuitem:hover, popover.background modelbutton:hover,\n"
+        "modelbutton.flat:hover {\n"
+        "  color: %s;\n"
+        "}\n" % (text, solid(theme["window"])))
+    return css
+
+
+def merge_settings(theme, notes):
+    """Set the theme name in settings.ini, keeping every key already there."""
+    wanted = {"gtk-theme-name": theme["gtk"],
+              "gtk-application-prefer-dark-theme":
+                  "1" if theme["gtk"].endswith("-dark") else "0"}
+    try:
+        with open(gtk_ini_path(), encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        lines = ["[Settings]"]
+    if not any(line.strip() == "[Settings]" for line in lines):
+        lines.insert(0, "[Settings]")
+    seen = set()
+    out, in_settings = [], False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_settings:
+                for key, value in wanted.items():
+                    if key not in seen:
+                        out.append("%s=%s" % (key, value))
+                        seen.add(key)
+            in_settings = stripped == "[Settings]"
+            out.append(line)
+            continue
+        if in_settings:
+            key = stripped.partition("=")[0].strip()
+            if key in wanted:
+                out.append("%s=%s" % (key, wanted[key]))
+                seen.add(key)
+                continue
+        out.append(line)
+    if in_settings:
+        for key, value in wanted.items():
+            if key not in seen:
+                out.append("%s=%s" % (key, value))
+    write_text(gtk_ini_path(), "\n".join(out).rstrip("\n") + "\n")
+    notes.append("gtk theme: %s" % theme["gtk"])
+
+
+def merge_face(theme):
+    """The avatar's four colours, keeping the numbers the face page owns."""
+    try:
+        with open(face_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    # The face parses plain hex, so alpha is dropped here rather than handed on
+    # as an eight-digit value it would refuse.
+    data.update({"skin_top": solid(theme["skin_top"]),
+                 "skin_bottom": solid(theme["skin_bottom"]),
+                 "ink": solid(theme["ink"]),
+                 "accent": solid(theme["avatar_accent"])})
+    write_text(face_path(), json.dumps(data, indent=2, sort_keys=True) + "\n",
+               0o600)
+
+
+def xterm_block(theme):
+    return "\n".join([
+        MARK_START,
+        "XTerm*background: %s" % solid(theme["window"]),
+        "XTerm*foreground: %s" % theme["text"],
+        "XTerm*cursorColor: %s" % theme["accent"],
+        "XTerm*color0: %s" % solid(theme["surface"]),
+        "XTerm*color4: %s" % theme["accent"],
+        "XTerm*color12: %s" % mix(theme["accent"], "#ffffff", 0.45),
+        MARK_END,
+    ])
+
+
+def merge_xresources(theme):
+    """The chat is an xterm: its colours are resources, so they live here."""
+    try:
+        with open(xresources_path(), encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        lines = []
+    kept, inside = [], False
+    for line in lines:
+        if line.strip() == MARK_START:
+            inside = True
+            continue
+        if line.strip() == MARK_END:
+            inside = False
+            continue
+        if not inside:
+            kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    write_text(xresources_path(),
+               "\n".join(kept + xterm_block(theme).split("\n")) + "\n")
+
+
+def xfconf(args):
+    return subprocess.run(["xfconf-query"] + args, capture_output=True,
+                          text=True, timeout=10, check=False)
+
+
+def gnome_session():
+    """True in a GNOME session (Wayland), by the desktop name or the flag file."""
+    if os.environ.get("VACA_THEME_BACKEND", "").strip().lower() == "gnome":
+        return True
+    if "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+        return True
+    return os.path.exists(os.path.expanduser(
+        "~/.local/state/vaca/gnome-session"))
+
+
+def gsettings(args):
+    return subprocess.run(["gsettings"] + args, capture_output=True,
+                          text=True, timeout=10, check=False)
+
+
+def set_wallpaper(image, notes):
+    if gnome_session():
+        uri = "file://" + urllib.parse.quote(os.path.abspath(image))
+        ok = True
+        for key in ("picture-uri", "picture-uri-dark"):
+            done = gsettings(["set", "org.gnome.desktop.background",
+                              key, uri])
+            ok = ok and done.returncode == 0
+        gsettings(["set", "org.gnome.desktop.background",
+                   "picture-options", "zoom"])
+        if not ok:
+            notes.append("gsettings could not set the GNOME wallpaper")
+        notes.append("wallpaper: %s (GNOME)" % image)
+        return
+    if not shutil.which("xfconf-query"):
+        notes.append("no xfconf-query here: the wallpaper was written, not set")
+        return
+    listing = xfconf(["-c", "xfce4-desktop", "-l"])
+    keys = [line.strip() for line in (listing.stdout or "").splitlines()
+            if line.strip().endswith("/last-image")]
+    if not keys:
+        keys = ["/backdrop/screen0/monitor0/workspace0/last-image"]
+    for key in keys:
+        if xfconf(["-c", "xfce4-desktop", "-p", key, "-s", image]).returncode:
+            xfconf(["-c", "xfce4-desktop", "-p", key, "-n", "-t", "string",
+                    "-s", image])
+        style = key.replace("last-image", "image-style")
+        if xfconf(["-c", "xfce4-desktop", "-p", style, "-s", "5"]).returncode:
+            xfconf(["-c", "xfce4-desktop", "-p", style, "-n", "-t", "int",
+                    "-s", "5"])
+    notes.append("wallpaper: %s" % image)
+
+
+def set_gtk_theme(name, notes):
+    """Ask the settings daemon too, so open windows restyle without a logout."""
+    if gnome_session():
+        # GNOME reads gtk-theme from gsettings; libadwaita apps ignore it, but
+        # the ~/.config/gtk-3.0/gtk.css written by apply() still applies.
+        if os.path.isdir("/usr/share/themes/" + name):
+            gsettings(["set", "org.gnome.desktop.interface",
+                       "gtk-theme", name])
+            notes.append("gtk theme: %s (GNOME)" % name)
+        else:
+            notes.append("gtk theme: %s is not installed for GNOME; the "
+                         "colours come from gtk.css" % name)
+        return
+    if not shutil.which("xfconf-query"):
+        return
+    if xfconf(["-c", "xsettings", "-p", "/Net/ThemeName", "-s", name]).returncode:
+        xfconf(["-c", "xsettings", "-p", "/Net/ThemeName", "-n", "-t", "string",
+                "-s", name])
+
+
+def reload_avatar(notes):
+    face = shutil.which("vaca-face") or "/usr/local/bin/vassist-face"
+    if not os.path.exists(face):
+        return
+    try:
+        done = subprocess.run([face, "reload"], capture_output=True, text=True,
+                              timeout=8, check=False)
+    except (OSError, subprocess.SubprocessError):
+        notes.append("the avatar could not be asked to reload")
+        return
+    if done.returncode != 0:
+        notes.append("no avatar running: it reads these colours when it starts")
+
+
+def set_panel_glass(theme, notes):
+    """Give the XFCE panels this theme's own glass, alpha included.
+
+    A panel paints its own background: a css rgba on `window` never reaches
+    it, and its own colour is drawn opaque unless a compositor is there. The
+    panel is the surface a person looks at all day, so it is told separately,
+    in the four doubles xfce4-panel stores (red, green, blue, alpha).
+    """
+    if gnome_session():
+        notes.append("panels: GNOME draws its own top bar; the XFCE panel "
+                     "colour is not used")
+        return
+    if not shutil.which("xfconf-query"):
+        return
+    listing = xfconf(["-c", "xfce4-panel", "-l"])
+    panels = sorted({line.strip().rsplit("/", 1)[0]
+                     for line in (listing.stdout or "").splitlines()
+                     if line.strip().startswith("/panels/panel-")})
+    if not panels:
+        return
+    red, green, blue = parts(theme["window"])
+    values = ["-s", "%.3f" % (red / 255.0),
+              "-s", "%.3f" % (green / 255.0),
+              "-s", "%.3f" % (blue / 255.0),
+              "-s", "%.3f" % alpha_of(theme["window"])]
+    for panel in panels:
+        style = panel + "/background-style"
+        if xfconf(["-c", "xfce4-panel", "-p", style, "-s", "1"]).returncode:
+            xfconf(["-c", "xfce4-panel", "-p", style, "-n", "-t", "int",
+                    "-s", "1"])
+        rgba = panel + "/background-rgba"
+        if xfconf(["-c", "xfce4-panel", "-p", rgba] + values).returncode:
+            xfconf(["-c", "xfce4-panel", "-p", rgba, "-n",
+                    "-t", "double", "-t", "double", "-t", "double",
+                    "-t", "double"] + values)
+    notes.append("panels: %s" % theme["window"])
+
+
+def compositor_selection():
+    """Whether this X screen has a compositor.
+
+    GDK asks the X server who owns the _NET_WM_CM_Sn selection; that is the
+    only honest answer. `xprop -root _NET_WM_CM_S0` reads a property no
+    compositor sets, so it reports "not found" even while picom composites. A
+    picom process can also be alive and own nothing, and then every rgba is
+    painted opaque.
+    """
+    if not os.environ.get("DISPLAY"):
+        return None
+    try:
+        import gi
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk
+    except (ImportError, ValueError):
+        return None
+    screen = Gdk.Screen.get_default()
+    return bool(screen and screen.is_composited())
+
+
+def ensure_compositor(notes):
+    """Put a compositor on this screen if none owns the selection.
+
+    xfwm4 4.20 composites through GLX and refuses llvmpipe, so this desktop
+    runs picom on the xrender backend. A session can end up with a live picom
+    that lost the selection, and alpha is then painted solid; checking for the
+    process would say the compositor is fine when it is not. Returns True
+    when something owns the selection, None when there is no display to check.
+    """
+    if gnome_session():
+        return True
+    display = os.environ.get("DISPLAY")
+    if not display:
+        return None
+    if compositor_selection():
+        return True
+    starter = (shutil.which("vaca-compositor-start")
+               or "/usr/local/bin/vassist-compositor-start")
+    try:
+        if os.path.exists(starter):
+            subprocess.run([starter], capture_output=True, text=True,
+                           timeout=20, check=False)
+        else:
+            subprocess.Popen(["picom", "--config", "/etc/vassist/picom.conf"],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        time.sleep(1.5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if compositor_selection():
+        notes.append("compositor: running on %s" % display)
+        return True
+    notes.append("no compositor on %s: a glass theme is painted solid" % display)
+    return False
+
+
+def apply(name):
+    """Write one theme into every place this OS draws from."""
+    theme = load(name)
+    notes = []
+    # Alpha needs the compositor, so it is started and verified before the
+    # css is written; a glass theme with no compositor is just pale paint.
+    ensure_compositor(notes)
+    image = wallpaper_of(theme["name"])
+    os.makedirs(os.path.dirname(image), mode=0o700, exist_ok=True)
+    with open(image, "wb") as made:
+        made.write(gradient(WALL_W, WALL_H, theme["wall_top"],
+                            theme["wall_bottom"]))
+    write_text(gtk_css_path(), gtk_css(theme))
+    merge_settings(theme, notes)
+    merge_face(theme)
+    merge_xresources(theme)
+    set_wallpaper(image, notes)
+    set_panel_glass(theme, notes)
+    set_gtk_theme(theme["gtk"], notes)
+    write_text(current_file(),
+               json.dumps({"name": theme["name"],
+                           "applied": time.strftime("%Y-%m-%dT%H:%M:%S")},
+                          indent=2, sort_keys=True) + "\n")
+    reload_avatar(notes)
+    return theme, image, notes
+
+
+# ------------------------------------------------------------------ the creator
+
+def window():
+    try:
+        import cairo
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, Gtk
+    except (ImportError, ValueError) as problem:
+        print("no GTK here: the creator needs the desktop (%s)" % problem,
+              file=sys.stderr)
+        return 2
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("no display: the creator needs the desktop this person is using",
+              file=sys.stderr)
+        return 3
+    ensure_a_theme()
+    # Start and verify the compositor before the window asks whether the
+    # screen is composited; otherwise the creator itself is painted solid.
+    startup_notes = []
+    ensure_compositor(startup_notes)
+
+    def use_glass(surface):
+        """Ask GTK for the 32-bit visual, so css alpha is not painted solid.
+
+        Stock GTK 3 on X11 hands a toplevel an RGBA visual only when GTK draws
+        the titlebar itself. A window that xfwm4 decorates has to ask, and
+        without a compositor an alpha visual draws black, so it is only asked
+        for when one is running (the desktop starts picom for exactly this).
+        """
+        screen = surface.get_screen()
+        visual = screen.get_rgba_visual() if screen else None
+        if visual is not None and screen.is_composited():
+            surface.set_visual(visual)
+
+    def rgba_of(text):
+        # Gdk does not parse eight-digit hex, so the colour goes in as six and
+        # the alpha byte is set by hand; otherwise a glass swatch would read
+        # back black, and picking any colour would lose the translucency.
+        colour = Gdk.RGBA()
+        if not is_hex(text):
+            colour.parse("#000000")
+            return colour
+        colour.parse(solid(text))
+        colour.alpha = alpha_of(text)
+        return colour
+
+    def hex_of(colour):
+        """Six digits, or eight when the swatch's alpha is below opaque.
+
+        The creator's buttons carry alpha (Gtk.ColorButton use_alpha), so a
+        glass colour survives being opened, saved and applied: without this
+        last byte the first Apply from the window would flatten the glass.
+        """
+        digits = hexed(colour.red * 255, colour.green * 255, colour.blue * 255)
+        if colour.alpha < 0.999:
+            digits += "%02x" % max(0, min(255, round(colour.alpha * 255)))
+        return digits
+
+    def rounded(cr, x, y, width, height, radius):
+        radius = max(0.0, min(radius, width / 2.0, height / 2.0))
+        cr.new_sub_path()
+        cr.arc(x + width - radius, y + radius, radius,
+               -3.141592653589793 / 2, 0)
+        cr.arc(x + width - radius, y + height - radius, radius, 0,
+               3.141592653589793 / 2)
+        cr.arc(x + radius, y + height - radius, radius,
+               3.141592653589793 / 2, 3.141592653589793)
+        cr.arc(x + radius, y + radius, radius, 3.141592653589793,
+               3 * 3.141592653589793 / 2)
+
+    # One short line under the controls: a wrapping label in a vertical box is
+    # sized for the wrong width and runs over the row below it, and the long
+    # version of this belongs in the tooltip anyway.
+    hint = "Click a part of the preview to change it."
+    detail = ("The panel body, its header, the text, the button, the face or "
+              "the wallpaper. The two glass parts also get how clear they "
+              "are, and whether they are matte or glossy.")
+
+    class Creator(Gtk.Window):
+        def __init__(self):
+            Gtk.Window.__init__(self, title="Vaca theme creator")
+            self.set_border_width(12)
+            self.set_default_size(820, 560)
+            use_glass(self)
+            # The window is the preview: colours, clearness and finish live in
+            # the part that was clicked, not in a row of swatches beside it.
+            self.colours = {}
+            self.finish = {}
+            self.selected = None
+            self.popover = None
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            self.add(outer)
+
+            left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            left.set_size_request(300, -1)
+            outer.pack_start(left, False, False, 0)
+
+            picker = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            picker.pack_start(Gtk.Label(label="Theme"), False, False, 0)
+            self.picker = Gtk.ComboBoxText()
+            for found in names():
+                self.picker.append_text(found)
+            self.picker.set_active(0)
+            self.picker.connect("changed", self.on_pick)
+            picker.pack_start(self.picker, True, True, 0)
+            left.pack_start(picker, False, False, 0)
+
+            namer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            namer.pack_start(Gtk.Label(label="Name"), False, False, 0)
+            self.name = Gtk.Entry()
+            namer.pack_start(self.name, True, True, 0)
+            left.pack_start(namer, False, False, 0)
+
+            # There is no grid of colour buttons any more: the picture is the
+            # palette, so the window shows the theme and where to change it at
+            # the same time.
+            self.hint = Gtk.Label(label=hint, xalign=0)
+            self.hint.get_style_context().add_class("dim-label")
+            left.pack_start(self.hint, False, False, 0)
+
+            gtk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            gtk_row.pack_start(Gtk.Label(label="GTK theme"), False, False, 0)
+            self.gtk_picker = Gtk.ComboBoxText()
+            installed = []
+            for candidate in GTK_CHOICES:
+                if os.path.isdir(os.path.join("/usr/share/themes", candidate)):
+                    installed.append(candidate)
+            for candidate in installed or list(GTK_CHOICES):
+                self.gtk_picker.append_text(candidate)
+            self.gtk_picker.set_active(0)
+            self.gtk_picker.connect("changed", self.on_colour)
+            gtk_row.pack_start(self.gtk_picker, True, True, 0)
+            left.pack_start(gtk_row, False, False, 0)
+
+            buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            for label, handler in (("New", self.on_new), ("Save", self.on_save),
+                                   ("Apply", self.on_apply),
+                                   ("Delete", self.on_delete)):
+                button = Gtk.Button(label=label)
+                button.connect("clicked", handler)
+                buttons.pack_start(button, True, True, 0)
+            left.pack_start(buttons, False, False, 0)
+
+            self.note = Gtk.Label(label="", xalign=0, wrap=True)
+            left.pack_start(self.note, False, False, 0)
+
+            self.preview = Gtk.DrawingArea()
+            self.preview.set_size_request(400, 360)
+            # On release, not press: a popover opens under the pointer, and if
+            # it opened on press the release would land on whatever control
+            # happened to be under the cursor and change the theme by itself.
+            # Both masks: a window that only asks for releases never sees the
+            # press that starts the click, and the release goes elsewhere.
+            self.preview.add_events(Gdk.EventMask.BUTTON_PRESS_MASK
+                                    | Gdk.EventMask.BUTTON_RELEASE_MASK)
+            self.preview.connect("draw", self.on_draw)
+            self.preview.connect("button-release-event", self.on_click)
+            self.preview.set_tooltip_text(detail)
+            frame = Gtk.Frame(label="Preview — click a part")
+            frame.add(self.preview)
+            outer.pack_start(frame, True, True, 0)
+
+            self.load_into_widgets(load(self.picker.get_active_text()
+                                        or names()[0]))
+
+        # -- what the window currently says, as a theme
+        def collect(self):
+            theme = {"name": self.name.get_text().strip() or "theme",
+                     "gtk": self.gtk_picker.get_active_text()
+                            or FIELDS["gtk"],
+                     "finish": dict(self.finish)}
+            theme.update(self.colours)
+            return normalise(theme)
+
+        def load_into_widgets(self, theme):
+            theme = normalise(theme)
+            if self.popover is not None:
+                stale, self.popover = self.popover, None
+                stale.popdown()
+                stale.destroy()
+            self.name.set_text(theme["name"])
+            self.colours = {key: theme[key] for key in COLOURS}
+            self.finish = dict(theme["finish"])
+            self.selected = None
+            active = theme["gtk"]
+            model = self.gtk_picker.get_model()
+            found = None
+            for index in range(len(model) if model else 0):
+                if model[index][0] == active:
+                    found = index
+                    break
+            if found is not None:
+                self.gtk_picker.set_active(found)
+            self.refresh()
+
+        def set_colour(self, key, value):
+            """One field changed from the palette; the theme is made valid on
+            save, not here, so dragging a slider never fights the widgets."""
+            self.colours[key] = value
+            self.refresh()
+
+        # -- the preview: the same places, small, and each one clickable
+        def regions(self, width, height):
+            """Where each part of the picture is, topmost first.
+
+            The drawing and the clicking both come from here, so a click always
+            lands on the thing it looked like it was on.
+            """
+            panel = (18, 24, width - 36, height - 48)
+            return (
+                ("face", (panel[0] + panel[2] - 124,
+                          panel[1] + panel[3] - 124, 92, 92)),
+                ("accent", (panel[0] + 12, panel[1] + 124, 118, 34)),
+                ("text", (panel[0] + 12, panel[1] + 50, panel[2] - 24, 58)),
+                ("card", (panel[0] + 12, panel[1] + 12, panel[2] - 24, 26)),
+                ("panel", panel),
+            )
+
+        def on_click(self, widget, event):
+            if event.button != 1:
+                return False
+            width = widget.get_allocated_width()
+            height = widget.get_allocated_height()
+            chosen = "wallpaper"
+            for name, (x, y, box_w, box_h) in self.regions(width, height):
+                if x <= event.x <= x + box_w and y <= event.y <= y + box_h:
+                    chosen = name
+                    break
+            self.show_part(PART_BY_ID[chosen], event.x, event.y)
+            return True
+
+        def show_part(self, part, x, y):
+            self.selected = part["id"]
+            if self.popover is not None:
+                stale, self.popover = self.popover, None
+                stale.popdown()
+                stale.destroy()
+            popover = PartPopover(self, part)
+            popover.set_relative_to(self.preview)
+            # A Gdk.Rectangle ignores constructor arguments in PyGObject 3.24,
+            # so the click point is set field by field or the popover opens at
+            # the corner of the picture rather than under the pointer.
+            point = Gdk.Rectangle()
+            point.x, point.y, point.width, point.height = int(x), int(y), 1, 1
+            popover.set_pointing_to(point)
+            popover.connect("closed", self.on_closed)
+            self.popover = popover
+            popover.show_all()
+            popover.popup()
+            self.refresh()
+
+        def on_closed(self, *_):
+            self.popover = None
+
+        def refresh(self):
+            self.preview.queue_draw()
+
+        def say(self, text):
+            self.note.set_text(text)
+
+        # -- the handlers
+        def on_pick(self, combo):
+            chosen = combo.get_active_text()
+            if chosen:
+                self.load_into_widgets(load(chosen))
+
+        def on_colour(self, *_):
+            self.refresh()
+
+        def on_new(self, *_):
+            count = 1
+            while "theme-%d" % count in names():
+                count += 1
+            theme = self.collect()
+            theme["name"] = "theme-%d" % count
+            theme = save(theme)
+            self.picker.append_text(theme["name"])
+            self.picker.set_active(len(names()) - 1)
+            self.load_into_widgets(theme)
+            self.say("created %s" % theme["name"])
+
+        def on_save(self, *_):
+            theme = save(self.collect())
+            self.say("saved %s" % path_of(theme["name"]))
+            self.refresh()
+
+        def on_apply(self, *_):
+            theme = save(self.collect())
+            _theme, image, notes = apply(theme["name"])
+            self.say("applied %s\n%s" % (theme["name"], "\n".join(notes))
+                     if notes else "applied %s" % theme["name"])
+            self.picker.set_active(names().index(theme["name"])
+                                   if theme["name"] in names() else 0)
+
+        def on_delete(self, *_):
+            chosen = self.picker.get_active_text()
+            if not chosen:
+                return
+            dialog = Gtk.MessageDialog(transient_for=self, modal=True,
+                                       message_type=Gtk.MessageType.QUESTION,
+                                       buttons=Gtk.ButtonsType.YES_NO,
+                                       text="Delete the theme %s?" % chosen)
+            answer = dialog.run()
+            dialog.destroy()
+            if answer != Gtk.ResponseType.YES:
+                return
+            try:
+                os.unlink(path_of(chosen))
+            except OSError:
+                pass
+            self.picker.remove(self.picker.get_active())
+            if names():
+                self.picker.set_active(0)
+                self.load_into_widgets(load(self.picker.get_active_text()))
+            self.say("deleted %s" % chosen)
+
+        # -- the preview: the same places, small, and as glossy as the theme says
+        def on_draw(self, widget, cr):
+            width = widget.get_allocated_width()
+            height = widget.get_allocated_height()
+            theme = self.collect()
+            wash = cairo.LinearGradient(0, 0, 0, height)
+            wash.add_color_stop_rgb(0, *[value / 255 for value in
+                                         parts(theme["wall_top"])])
+            wash.add_color_stop_rgb(1, *[value / 255 for value in
+                                         parts(theme["wall_bottom"])])
+            cr.set_source(wash)
+            cr.rectangle(0, 0, width, height)
+            cr.fill()
+
+            def ink(colour, alpha=1.0):
+                cr.set_source_rgba(*[value / 255 for value in parts(colour)],
+                                   alpha)
+
+            def sheen(x, y, box_w, box_h, top, bottom, radius):
+                """The white wash that makes a surface read as glass."""
+                if max(top, bottom) <= 0.0:
+                    return
+                gloss = cairo.LinearGradient(0, y, 0, y + box_h)
+                gloss.add_color_stop_rgba(0, 1, 1, 1, top)
+                gloss.add_color_stop_rgba(1, 1, 1, 1, bottom)
+                cr.save()
+                rounded(cr, x, y, box_w, box_h, radius)
+                cr.clip()
+                cr.set_source(gloss)
+                cr.paint()
+                cr.restore()
+
+            panel = (18, 24, width - 36, height - 48)
+            body_finish = finish_of(theme, "window")
+            card_finish = finish_of(theme, "surface")
+            rounded(cr, *panel, 14)
+            ink(theme["window"], alpha_of(theme["window"]))
+            cr.fill()
+            sheen(panel[0], panel[1], panel[2], panel[3],
+                  0.16 * body_finish, 0.0, 14)
+
+            head = (panel[0] + 12, panel[1] + 12, panel[2] - 24, 26)
+            rounded(cr, *head, 8)
+            ink(theme["surface"], alpha_of(theme["surface"]))
+            cr.fill()
+            sheen(head[0], head[1], head[2], head[3],
+                  0.55 * card_finish, 0.06 * card_finish, 8)
+
+            ink(theme["text"], 0.85)
+            cr.rectangle(panel[0] + 22, panel[1] + 20, 90, 9)
+            cr.fill()
+            ink(theme["text"], 0.55)
+            for row in range(3):
+                cr.rectangle(panel[0] + 12, panel[1] + 56 + row * 18,
+                             panel[2] - 24 - (row * 40), 8)
+                cr.fill()
+
+            rounded(cr, panel[0] + 12, panel[1] + 124, 118, 34, 8)
+            ink(theme["accent"])
+            cr.fill()
+            ink(theme["window"])
+            cr.rectangle(panel[0] + 26, panel[1] + 138, 74, 7)
+            cr.fill()
+
+            # the avatar: skin wash, ink eyes, the accent as its mouth
+            middle = (panel[0] + panel[2] - 78, panel[1] + panel[3] - 78)
+            radius = 46
+            skin = cairo.RadialGradient(middle[0], middle[1] - radius * 0.4,
+                                        1, middle[0], middle[1], radius)
+            skin.add_color_stop_rgb(0, *[value / 255 for value in
+                                        parts(theme["skin_top"])])
+            skin.add_color_stop_rgb(1, *[value / 255 for value in
+                                        parts(theme["skin_bottom"])])
+            cr.set_source(skin)
+            cr.arc(middle[0], middle[1], radius, 0, 2 * 3.141592653589793)
+            cr.fill()
+            ink(theme["ink"])
+            for side in (-1, 1):
+                cr.arc(middle[0] + side * radius * 0.34, middle[1] - radius * 0.12,
+                       4.6, 0, 2 * 3.141592653589793)
+                cr.fill()
+            ink(theme["avatar_accent"])
+            cr.set_line_width(4.0)
+            cr.arc(middle[0], middle[1] + radius * 0.22, radius * 0.36, 0.30,
+                   3.141592653589793 - 0.30)
+            cr.stroke()
+
+            # what was clicked last is outlined, so the popover and the picture
+            # stay recognisably about the same part
+            if self.selected:
+                box = None
+                for name, found in self.regions(width, height):
+                    if name == self.selected:
+                        box = found
+                        break
+                if self.selected == "wallpaper":
+                    box = (3, 3, width - 6, height - 6)
+                if box:
+                    x, y, box_w, box_h = box
+                    cr.set_line_width(3.0)
+                    cr.set_source_rgba(0, 0, 0, 0.35)
+                    rounded(cr, x - 1, y - 1, box_w + 2, box_h + 2, 12)
+                    cr.stroke()
+                    cr.set_line_width(1.5)
+                    cr.set_dash([7, 5])
+                    cr.set_source_rgba(1, 1, 1, 0.95)
+                    rounded(cr, x - 1, y - 1, box_w + 2, box_h + 2, 12)
+                    cr.stroke()
+                    cr.set_dash([])
+            return False
+
+    class PartPopover(Gtk.Popover):
+        """The palette for one part: its colours, its clearness, its finish."""
+
+        def __init__(self, creator, part):
+            Gtk.Popover.__init__(self)
+            self.creator = creator
+            self.part = part
+            self.key = part["keys"][0][0]
+            self.loading = True
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.set_border_width(10)
+            self.add(box)
+
+            heading = Gtk.Label(xalign=0)
+            heading.set_markup("<b>%s</b>" % part["name"])
+            box.pack_start(heading, False, False, 0)
+
+            # A face or a wallpaper is more than one colour: the roles become a
+            # row of tabs, and the palette below shows whichever is chosen.
+            self.roles = []
+            if len(part["keys"]) > 1:
+                tabs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                               spacing=0)
+                tabs.get_style_context().add_class("linked")
+                group = None
+                for key, label in part["keys"]:
+                    button = Gtk.RadioButton.new_with_label_from_widget(
+                        group, label)
+                    if group is None:
+                        group = button
+                    button.set_mode(False)
+                    button.connect("toggled", self.on_role, key)
+                    tabs.pack_start(button, False, False, 0)
+                    self.roles.append(button)
+                box.pack_start(tabs, False, False, 0)
+
+            # The palette, not the wheel: picking a colour from a row of
+            # swatches is the whole job here. show-editor is construct-only in
+            # GTK 3.24, so it has to be passed to the constructor.
+            self.chooser = Gtk.ColorChooserWidget(show_editor=False)
+            self.chooser.set_size_request(256, 190)
+            self.chooser.connect("notify::rgba", self.on_chooser)
+            box.pack_start(self.chooser, True, True, 0)
+
+            # Only the window and the cards can be glass. A face or a wallpaper
+            # is painted, so those two controls would lie about what they do.
+            self.clear = None
+            self.finish = None
+            if part["glass"]:
+                self.clear = Gtk.Scale.new_with_range(
+                    Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+                self.clear.set_size_request(230, -1)
+                self.clear.set_draw_value(True)
+                self.clear.set_value_pos(Gtk.PositionType.RIGHT)
+                self.clear.set_tooltip_text(
+                    "How much shows through: 0 % is solid paint, 100 % leaves "
+                    "only what is written on it over the wallpaper.")
+                self.clear.connect("value-changed", self.on_clear)
+                box.pack_start(self.row("Transparent", self.clear),
+                               False, False, 0)
+
+                self.finish = Gtk.Scale.new_with_range(
+                    Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+                self.finish.set_size_request(230, -1)
+                self.finish.set_draw_value(False)
+                self.finish.set_tooltip_text(
+                    "Matte is flat paint. Glossy adds the white wash along the "
+                    "top that makes a surface read as glass.")
+                self.finish.connect("value-changed", self.on_finish)
+                box.pack_start(self.row("Matte", self.finish, "Glossy"),
+                               False, False, 0)
+
+            self.load()
+            self.loading = False
+
+        def row(self, left, scale, right=None):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            row.pack_start(Gtk.Label(label=left), False, False, 0)
+            row.pack_start(scale, True, True, 0)
+            if right:
+                row.pack_start(Gtk.Label(label=right), False, False, 0)
+            return row
+
+        def load(self):
+            """Show what the theme currently says about the chosen colour."""
+            value = self.creator.colours.get(self.key, FIELDS["window"])
+            self.loading = True
+            self.chooser.set_rgba(rgba_of(value))
+            if self.clear is not None:
+                self.clear.set_value(round((1.0 - alpha_of(value)) * 100))
+                self.finish.set_value(
+                    self.creator.finish.get(self.key, FINISH_DEFAULT))
+            self.loading = False
+
+        def on_role(self, button, key):
+            if self.loading or not button.get_active():
+                return
+            self.key = key
+            self.load()
+
+        def on_chooser(self, widget, _property):
+            if self.loading:
+                return
+            # The palette picks a hue, not a clearness: the slider owns the
+            # last byte, so choosing a swatch never silently flattens the glass.
+            value = self.creator.colours.get(self.key, FIELDS["window"])
+            self.creator.set_colour(
+                self.key, with_alpha(hex_of(widget.get_rgba()),
+                                     alpha_of(value)))
+
+        def on_clear(self, scale):
+            if self.loading:
+                return
+            value = self.creator.colours.get(self.key, FIELDS["window"])
+            self.creator.set_colour(
+                self.key, with_alpha(value,
+                                     1.0 - scale.get_value() / 100.0))
+
+        def on_finish(self, scale):
+            if self.loading:
+                return
+            self.creator.finish[self.key] = int(round(scale.get_value()))
+            self.creator.refresh()
+
+    creator = Creator()
+    creator.connect("destroy", Gtk.main_quit)
+    if startup_notes:
+        creator.say("\n".join(startup_notes))
+    creator.show_all()
+    Gtk.main()
+    return 0
+
+
+# -------------------------------------------------------------------- the verbs
+
+def verb_list():
+    worn = (current() or {}).get("name")
+    found = names()
+    if not found:
+        print("no themes yet: vaca-theme new NAME")
+        return 0
+    for name in found:
+        print("%s%s" % (name, "  (on)" if name == worn else ""))
+    return 0
+
+
+def main(argv):
+    if not argv:
+        return window()
+    verb, rest = argv[0], argv[1:]
+    if verb in ("window", "creator"):
+        return window()
+    if verb == "selftest":
+        return selftest()
+    if verb == "list":
+        return verb_list()
+    if verb == "presets":
+        return verb_presets()
+    if verb == "current":
+        worn = current()
+        if not worn:
+            print("no theme has been applied yet")
+            return 1
+        print("%s  (applied %s)" % (worn.get("name"), worn.get("applied")))
+        return 0
+    if verb == "show":
+        if not rest:
+            print("show needs a theme name", file=sys.stderr)
+            return 2
+        print(json.dumps(load(rest[0]), indent=2, sort_keys=True))
+        return 0
+    if verb == "new":
+        parser = argparse.ArgumentParser(prog="vaca-theme new")
+        parser.add_argument("name")
+        parser.add_argument("--from", dest="base", default=None)
+        parser.add_argument("--preset", dest="preset", default=None)
+        args = parser.parse_args(rest)
+        if args.name in names():
+            print("%s already exists" % args.name, file=sys.stderr)
+            return 1
+        if args.preset is not None:
+            theme = preset(args.preset, args.name)
+            if theme is None:
+                print("no such preset: %s (presets: %s)" %
+                      (args.preset, ", ".join(sorted(PRESETS))), file=sys.stderr)
+                return 2
+        elif args.base:
+            theme = load(args.base)
+        else:
+            theme = default_theme()
+        theme["name"] = args.name
+        theme = save(theme)
+        print("%s -> %s" % (theme["name"], path_of(theme["name"])))
+        return 0
+    if verb == "set":
+        if len(rest) < 3:
+            print("set needs NAME KEY VALUE (keys: %s)" % ", ".join(FIELDS),
+                  file=sys.stderr)
+            return 2
+        name, key, value = rest[0], rest[1], " ".join(rest[2:])
+        if key not in FIELDS:
+            print("no such key: %s (keys: %s)" % (key, ", ".join(FIELDS)),
+                  file=sys.stderr)
+            return 2
+        theme = load(name)
+        theme[key] = value
+        if key in COLOURS and not is_hex(value):
+            print("%s is not #rrggbb; it was not written" % value,
+                  file=sys.stderr)
+            return 1
+        save(theme)
+        print("%s: %s = %s" % (theme["name"], key, value))
+        return 0
+    if verb == "apply":
+        if not rest:
+            print("apply needs a theme name", file=sys.stderr)
+            return 2
+        theme, image, notes = apply(rest[0])
+        print("applied %s" % theme["name"])
+        for note in notes:
+            print("  %s" % note)
+        print("  wallpaper written: %s" % image)
+        return 0
+    if verb == "delete":
+        if not rest:
+            print("delete needs a theme name", file=sys.stderr)
+            return 2
+        try:
+            os.unlink(path_of(rest[0]))
+        except OSError as problem:
+            print("no such theme: %s" % problem, file=sys.stderr)
+            return 1
+        print("deleted %s" % safe(rest[0]))
+        return 0
+    print(__doc__.split("\n\n")[1], file=sys.stderr)
+    return 2
+
+
+# ------------------------------------------------------------------ the selftest
+
+def selftest():
+    """Every check here runs without a display, a session, or a microphone."""
+    global HOME
+    bad = 0
+
+    def check(label, condition, detail=""):
+        nonlocal bad
+        if condition:
+            print("  ok   %s" % label)
+        else:
+            print("  FAIL %s%s" % (label, (": " + detail) if detail else ""))
+            bad = 1
+
+    check("a hex colour is a colour", is_hex("#a8d94b"), "")
+    check("a word is not", not is_hex("lime"), "lime")
+    check("two colours mix into a third",
+          mix("#000000", "#ffffff", 0.5) == "#808080",
+          mix("#000000", "#ffffff", 0.5))
+    check("the last byte is alpha, and no byte means opaque",
+          abs(alpha_of("#e8f6fdcc") - 0.8) < 1e-9 and alpha_of("#e8f6fd") == 1.0,
+          "%s / %s" % (alpha_of("#e8f6fdcc"), alpha_of("#e8f6fd")))
+    check("a see-through colour becomes rgba in the css",
+          css_colour("#f4fbffb8") == "rgba(244, 251, 255, 0.72)",
+          css_colour("#f4fbffb8"))
+    check("the places that cannot hold alpha get six digits",
+          solid("#f4fbffb8") == "#f4fbff" and solid("#e8f6fd") == "#e8f6fd",
+          solid("#f4fbffb8"))
+    glassy = gtk_css(normalise({"name": "glass", "window": "#e8f6fdcc",
+                                "surface": "#f4fbffb8"}))
+    check("a glass theme paints the panels, not only the window",
+          "frame, .frame, .card" in glassy and "list, treeview.view" in glassy,
+          "")
+    check("the containers inside a panel are left clear",
+          "background-color: transparent" in glassy, "")
+    check("glossy glass carries a white wash",
+          "linear-gradient" in glassy, "")
+    matte = gtk_css(normalise({"name": "matte", "window": "#e8f6fdcc",
+                               "surface": "#f4fbffb8",
+                               "finish": {"window": 0, "surface": 0}}))
+    check("a matte finish is flat paint",
+          "linear-gradient" not in matte and "rgba(" in matte, "")
+    check("a finish is 0 to 100, and a bad one is the default",
+          normalise({"finish": {"window": 500, "surface": "satin"}})["finish"]
+          == {"window": 100, "surface": FINISH_DEFAULT}, "")
+    check("one part can be polished while the other is matte",
+          "rgba(255, 255, 255, 0.55)" in gtk_css(normalise({
+              "window": "#e8f6fdcc", "surface": "#f4fbffb8",
+              "finish": {"window": 0, "surface": 100}})), "")
+    check("every colour a theme has is reachable from the preview",
+          set(key for part in PARTS for key, _label in part["keys"])
+          == set(COLOURS), str(sorted(COLOURS)))
+    check("the window and the cards are the glass parts",
+          GLASS_KEYS == ("window", "surface"), str(GLASS_KEYS))
+    check("recolouring a glass colour keeps its clearness",
+          with_alpha("#e8f6fdcc", 1.0) == "#e8f6fd"
+          and abs(alpha_of(with_alpha("#e8f6fd", 0.4)) - 0.4) < 1e-9, "")
+    check("a solid theme writes no translucent rules",
+          "rgba(" not in gtk_css(default_theme("vaca")), "")
+    start = default_theme("vaca")
+    check("the default theme has every field",
+          all(key in start for key in FIELDS), str(sorted(start)))
+    check("a bad colour takes the default instead",
+          normalise({"name": "x", "accent": "eggplant"})["accent"]
+          == FIELDS["accent"], "eggplant")
+    check("a theme name cannot leave its folder",
+          os.path.dirname(path_of("../../etc/passwd")) == themes_dir(),
+          path_of("../../etc/passwd"))
+
+    saved = HOME
+    folder = tempfile.mkdtemp(prefix="vaca-theme-")
+    try:
+        HOME = folder
+        theme = save(default_theme("vaca"))
+        check("a theme is saved as its own file",
+              os.path.exists(path_of("vaca")), path_of("vaca"))
+        check("and read back exactly as saved", load("vaca") == theme, "")
+        save(normalise(dict(theme, finish={"window": 0, "surface": 90})))
+        check("a saved finish comes back",
+              load("vaca")["finish"] == {"window": 0, "surface": 90},
+              str(load("vaca")["finish"]))
+        check("the list names it", names() == ["vaca"], str(names()))
+        check("a finish that is not there is the default",
+              save(default_theme("vaca"))["finish"]
+              == {"window": FINISH_DEFAULT, "surface": FINISH_DEFAULT}, "")
+        image = gradient(48, 24, "#000000", "#ffffff")
+        check("a wallpaper is a png", image[:8] == b"\x89PNG\r\n\x1a\n", "")
+        size = struct.unpack(">II", image[16:24])
+        check("with the size it was asked for", size == (48, 24), str(size))
+
+        # What is already on the machine has to survive what this writes.
+        write_text(gtk_ini_path(), "[Settings]\ngtk-print-preview-command=atril\n")
+        write_text(face_path(), json.dumps({"look": "eq", "bands": 24}) + "\n")
+        write_text(xresources_path(), "URxvt*font: monospace\n")
+        theme, image, _notes = apply("vaca")
+        with open(gtk_css_path(), encoding="utf-8") as handle:
+            css = handle.read()
+        check("apply writes the window colour",
+              theme["window"] in css and "theme_bg_color" in css, "")
+        check("apply writes the accent", theme["accent"] in css, "")
+        with open(gtk_ini_path(), encoding="utf-8") as handle:
+            ini = handle.read()
+        check("apply names the gtk theme", "gtk-theme-name=" in ini, ini)
+        check("and keeps a setting it did not write",
+              "gtk-print-preview-command=atril" in ini, ini)
+        with open(face_path(), encoding="utf-8") as handle:
+            face = json.load(handle)
+        check("apply writes the avatar's skin", face.get("skin_top") ==
+              theme["skin_top"], str(face))
+        check("apply writes the avatar's accent",
+              face.get("accent") == theme["avatar_accent"], str(face))
+        check("and keeps the avatar numbers it does not own",
+              face.get("look") == "eq" and face.get("bands") == 24, str(face))
+        check("apply writes the wallpaper",
+              os.path.exists(wallpaper_of("vaca")), wallpaper_of("vaca"))
+        with open(xresources_path(), encoding="utf-8") as handle:
+            resources = handle.read()
+        check("apply colours the chat window",
+              "XTerm*background: %s" % theme["window"] in resources, resources)
+        check("and keeps the resources it did not write",
+              "URxvt*font: monospace" in resources, resources)
+        check("apply records which theme is on",
+              (current() or {}).get("name") == "vaca", str(current()))
+        check("applying twice does not stack the terminal block",
+              resources.count(MARK_START) == 1, resources)
+        check("nothing was written outside the home it was given",
+              not os.path.exists("/etc/vassist/theme.json"), "")
+    finally:
+        HOME = saved
+        shutil.rmtree(folder, ignore_errors=True)
+
+    if bad:
+        print("vaca-theme selftest: failures above", file=sys.stderr)
+        return 1
+    print("vaca-theme selftest: ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

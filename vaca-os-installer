@@ -52,6 +52,11 @@ updates). A failed check runs again at the next boot.
 v0.10 (2026-12-31): OS archives 2026-12-31 (App Function Bible, list and
 file tools, Vaca Chat fixes) and the next11 LoRA adapter.
 
+v0.11 (2027-01-01): OS archives 2027-01-01. The base is Ubuntu 26.10
+(GNOME 51 installed; XFCE stays the default session, GNOME is a choice at
+login). The rootfs has the Vaca GNOME 51 changes and the "Ask this machine"
+Close button.
+
 The root filesystem, the home template, the Windows apps and the LLM come
 from Hugging Face. The URL and the SHA256 of each file are checked.
 
@@ -67,14 +72,14 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.10"
+VERSION = "0.11"
 PLAN_PATH = os.path.join(os.path.expanduser("~"), ".config", "vaca",
                          "install-plan.json")
 MIN_ESP_MIB = 538            # subiquity uses 538 MiB as the ESP minimum
 DEFAULT_ESP_MIB = 1024
 DEFAULT_BOOT_MIB = 1024
 BIOS_GRUB_MIB = 1
-MIN_ROOT_GIB = 20            # Vaca OS base image is about 18 GiB
+MIN_ROOT_GIB = 24            # 2027-01-01 rootfs is about 20 GiB uncompressed
 ROOT_LABEL = "VACAOS"
 DEFAULT_PASSWORD = "gemini101"
 
@@ -82,10 +87,10 @@ DEFAULT_PASSWORD = "gemini101"
 HF_OS_BASE = "https://huggingface.co/datasets/StevenWoods/vaca-os/resolve/main/"
 HF_LLM_BASE = "https://huggingface.co/StevenWoods/vaca-llm/resolve/main/"
 OS_FILES = {
-    "rootfs": ("vaca-os-rootfs-20261231.tar.zst",
-               "666189efdfb2c41ae23b881dd4906a8cc5c8e5a6028c1666157dd4a70b0b11ff"),
-    "home":   ("vaca-os-home-20261231.tar.zst",
-               "ed86c9eb16a66b661488aada904345f92a8cd05a2fe3916126c7f84ac5efc7c7"),
+    "rootfs": ("vaca-os-rootfs-20270101.tar.zst",
+               "f3565dedae95967e9555002c34fc0a1c5ea65cb516df38802e67a369a4033728"),
+    "home":   ("vaca-os-home-20270101.tar.zst",
+               "a30c9636428e17a91e08711789179a5df9a6e40a4224b46e7281be83917a1086"),
     "winapp": ("vaca-os-winapp-20261221.tar.zst",
                "815d4527c40dbcfba5bea5cfa4f564a6ad3f5dfadce7092fab318c34d66017f2"),
 }
@@ -1590,7 +1595,7 @@ def selftest():
           all(p["role"] != "bios_grub" for p in bios["partitions"]))
 
     # v0.2: install, downloads, apps
-    check("installer version is 0.10", VERSION == "0.10")
+    check("installer version is 0.11", VERSION == "0.11")
     cfg = three_door_grub_cfg("vmlinuz-7.3.3-vaca1",
                               "initrd.img-7.3.3-vaca1")
     check("grub.cfg has the three Vaca doors",

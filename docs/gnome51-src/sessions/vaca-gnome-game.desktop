@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Vaca OS GNOME (Game)
+Comment=Vaca OS on the GNOME desktop (Wayland). Door: game.
+Exec=/usr/local/bin/vaca-session game gnome
+Type=Application
+DesktopNames=GNOME
+X-LightDM-Session-Type=wayland
+X-GDM-SessionRegisters=true

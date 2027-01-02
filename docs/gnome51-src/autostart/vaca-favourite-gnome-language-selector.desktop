@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Language Support
+Comment=vaca: opens at login because you use it (6 opens)
+Exec=/usr/local/bin/vassist-apps open gnome-language-selector --restored
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-XFCE-Autostart-enabled=true

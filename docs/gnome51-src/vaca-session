@@ -1,0 +1,58 @@
+#!/bin/bash
+# vaca-session <door> [gnome] — the Exec= of the greeter entries. Applies the
+# door, then starts the session. If the door cannot be applied, it falls back to
+# Desktop and says so in one line (§17.7 item 4).
+#
+# With a second word "gnome" it starts the GNOME (Wayland) desktop instead of
+# XFCE. The door (desktop, game, work) is applied the same way. An X11-only
+# helper (picom, the window manager keeper, clipman) checks $state/gnome-session
+# and stays off; the XFCE session deletes the file again.
+door=${1:-desktop}
+shell=${2:-xfce}
+state="$HOME/.local/state/vaca"
+mkdir -p "$state"
+
+if ! sudo -n /usr/local/sbin/vassist-mode "$door"; then
+  echo "$(date -Is) door=$door FAILED, falling back to desktop" >>"$state/session.log" 2>/dev/null || true
+  printf 'vaca: the %s door failed to load; starting Desktop instead\n' "$door" >&2
+  sudo -n /usr/local/sbin/vassist-mode desktop || printf 'vaca: Desktop door also failed; starting stock session\n' >&2
+  door=desktop
+fi
+echo "$(date -Is) session=$door started" >>"$state/session.log" 2>/dev/null || true
+
+# Game door: ask PipeWire for a small quantum; a game without it still runs.
+[ "$door" = game ] && export PIPEWIRE_QUANTUM=128/48000
+
+# Keep this door's hidden launchers out of the shell's menus (absent = no-op).
+export XDG_DATA_DIRS="/usr/share/vassist/hide/$door:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# Icons that belong to one door are staged in /usr/share/vassist/doors/<door>/Desktop
+# and put on this user's desktop only while that door is the one starting — the
+# GPU controller is the first of them: a tool for the game door, not for Work.
+# A door that is not the owner of a staged icon removes it again, so switching
+# doors never leaves yesterday's tool sitting on the desktop.
+mkdir -p "$HOME/Desktop" 2>/dev/null
+for staged in /usr/share/vassist/doors/*/Desktop/*.desktop; do
+  [ -f "$staged" ] || continue
+  owner=$(basename "$(dirname "$(dirname "$staged")")")
+  icon=$(basename "$staged")
+  if [ "$owner" = "$door" ]; then
+    cp -f "$staged" "$HOME/Desktop/$icon" 2>/dev/null \
+      && chmod 0755 "$HOME/Desktop/$icon" 2>/dev/null
+  else
+    rm -f "$HOME/Desktop/$icon" 2>/dev/null
+  fi
+done
+
+if [ "$shell" = gnome ]; then
+  : >"$state/gnome-session"
+  export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+  export XDG_SESSION_DESKTOP=vaca-gnome
+  # "ubuntu" is the GNOME mode Ubuntu uses: it brings the dock and the desktop
+  # icons extension. VACA_GNOME_MODE=gnome gives the stock GNOME look instead.
+  export GNOME_SHELL_SESSION_MODE=${VACA_GNOME_MODE:-ubuntu}
+  [ -x /usr/local/bin/vaca-gnome-setup ] && /usr/local/bin/vaca-gnome-setup
+  exec /usr/bin/gnome-session
+fi
+rm -f "$state/gnome-session"
+exec startxfce4

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Mouse and Touchpad
+Comment=vaca: opens at login because you use it (5 opens)
+Exec=/usr/local/bin/vassist-apps open xfce-mouse-settings --restored
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-XFCE-Autostart-enabled=true

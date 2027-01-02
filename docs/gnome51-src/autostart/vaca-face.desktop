@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vaca face
+Comment=The model's face at the edge of the screen
+Exec=/usr/local/bin/vassist-face
+Terminal=false
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

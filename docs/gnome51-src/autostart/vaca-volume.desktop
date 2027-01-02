@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Vaca volume
+Comment=Set the default output to full volume once the session has one
+Exec=/usr/local/bin/vassist-volume
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Vaca dictation key
+Comment=Give the dictation window Super+D, unless the person has bound it already
+Exec=/home/vaca/bin/vassist-dictate bind
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
